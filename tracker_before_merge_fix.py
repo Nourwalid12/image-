@@ -1,0 +1,530 @@
+"""
+tracker.py - the whole tracking pipeline (classical CV only, no deep learning).
+
+Stages (same names as the assignment):
+  1. DETECT        background subtraction -> moving blobs
+  2. REPRESENT     color histogram of each blob
+  3. ASSOCIATE     match blobs to existing tracks (histogram + centroid distance)
+  4. MANAGE TRACKS confirm new IDs, retire lost ones
+  5. REFINE        constant-velocity prediction to survive short occlusions
+
+Every design choice is a field of `Config`, so the ablation study can switch
+choices on/off without touching the code.
+
+Quick test with a webcam window:   python tracker.py --cam 0
+Quick test on a clip:              python tracker.py --video clips/scenario_01_warmup.mp4
+"""
+import argparse
+import json
+import sys
+import time
+from dataclasses import dataclass, asdict, replace
+from pathlib import Path
+
+import cv2
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+# --------------------------------------------------------------------------
+# Scenario names / file locations (shared by all the scripts)
+# --------------------------------------------------------------------------
+SCENARIOS = {1: "warmup", 2: "lookalikes", 3: "crossing", 4: "lighting",
+             5: "revolving", 6: "quickhands"}
+CLIP_DIR = Path("clips")
+
+
+def clip_paths(n, clip_dir=CLIP_DIR):
+    """Return (video_path, ground_truth_path) for scenario number n."""
+    stem = f"scenario_{n:02d}_{SCENARIOS[n]}"
+    return Path(clip_dir) / f"{stem}.mp4", Path(clip_dir) / f"{stem}.gt.json"
+
+
+def open_camera(index=0):
+    """Open a webcam. On Windows, DirectShow starts faster and is more reliable."""
+    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW) if sys.platform == "win32" \
+        else cv2.VideoCapture(index)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    return cap
+
+
+# --------------------------------------------------------------------------
+# Configuration: every tunable choice lives here (used by the ablation study)
+# --------------------------------------------------------------------------
+@dataclass
+class Config:
+    # ---- detect ----
+    bg_method: str = "running_avg"    # "running_avg" | "framediff"
+    smooth_order: str = "before"      # blur "before" / "after" subtraction / "none"
+    blur_ksize: int = 5
+    diff_thresh: int = 25             # pixel difference that counts as "moving"
+    bg_alpha: float = 0.02            # background learning rate where nothing moves
+    bg_alpha_fg: float = 0.003        # much slower learning under moving blobs (no trails)
+    min_area: int = 2000               # ignore blobs smaller than this (pixels)
+    max_area_frac: float = 0.6        # ignore blobs bigger than this share of the frame
+    compensate_lighting: bool = True  # cancel global brightness changes (camera auto-exposure, lamps)
+    lighting_mode: str = "gain"       # "gain" = divide by the brightness ratio, "shift" = subtract
+    light_jump: float = 0.15          # LAMP SWITCH = mean brightness changes >15% from one frame to the next
+    light_event_frames: int = 30      # ...then re-learn the background fast for this many frames (0 = off)
+    light_event_alpha: float = 0.2    # ...at this learning rate, everywhere (even under moving blobs)
+    remove_ghosts: bool = True        # heal "ghosts": holes left in the background by an object that moved away
+    ghost_ratio: float = 1.5          # ghost if the blob outline is this many times sharper in the background
+    color_filter: str = "none"        # "white" = keep only white pixels inside moving blobs
+                                      # (finds a white mug, not the arm holding it); "none" = plain motion
+    white_s_max: int = 45             # "white" = saturation at most this (0-255) ...
+    white_v_min: int = 140            # ... and brightness at least this (0-255)
+    # ---- represent ----
+    color_space: str = "hsv"          # "hsv" | "rgb" | "lab"
+    hist_bins: int = 16
+    hist_update: float = 0.3          # how fast a track's histogram adapts
+    # ---- associate ----
+    metric: str = "bhattacharyya"     # "bhattacharyya" | "correlation" | "intersection"
+    assoc: str = "hungarian"          # "hungarian" | "greedy"
+    use_hist: bool = True             # False = centroid-only matching
+    w_hist: float = 0.5               # weight of histogram distance in the cost
+    gate_frac: float = 0.25           # max jump between frames (fraction of frame width)
+    gate_order: str = "before"        # centroid gating "before" / "after" histogram compare
+    max_cost: float = 0.6             # reject matches costlier than this
+    # ---- manage tracks ----
+    confirm_hits: int = 5             # matches in a row before a track gets an ID
+    max_missed: int = 30              # frames a track may go unmatched before it dies
+    use_retirement: bool = True       # False = tracks never die (ablation)
+    # ---- refine ----
+    use_prediction: bool = True       # constant-velocity position prediction
+    split_merged: bool = True         # when 2 tracks merge into 1 blob, keep both tracks alive
+    merge_min_hits: int = 15          # ...but only tracks seen for real at least this many frames
+    merge_max_frames: int = 400        # ...and for at most this many frames in a row (then let it die)
+
+    def but(self, **kw):
+        """Copy of this config with some fields changed."""
+        return replace(self, **kw)
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+def id_color(track_id):
+    """A bright, repeatable BGR color for each ID."""
+    hue = int((track_id * 47) % 180)
+    bgr = cv2.cvtColor(np.uint8([[[hue, 220, 255]]]), cv2.COLOR_HSV2BGR)[0, 0]
+    return int(bgr[0]), int(bgr[1]), int(bgr[2])
+
+
+def draw_tracks(frame, outputs):
+    """Draw a box + 'ID n' label (one color per ID) on a copy of the frame."""
+    img = frame.copy()
+    for o in outputs:
+        x, y, w, h = o["bbox"]
+        col = id_color(o["id"])
+        cv2.rectangle(img, (x, y), (x + w, y + h), col, 2)
+        cv2.putText(img, f"ID {o['id']:02d}", (x, max(15, y - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2, cv2.LINE_AA)
+    return img
+
+
+def hist_distance(h1, h2, metric):
+    """Distance between two L1-normalised histograms, scaled to 0 (same) .. 1 (different)."""
+    if metric == "bhattacharyya":
+        bc = np.sum(np.sqrt(h1 * h2))
+        return float(np.sqrt(max(0.0, 1.0 - bc)))
+    if metric == "correlation":
+        a, b = h1 - h1.mean(), h2 - h2.mean()
+        denom = np.sqrt(np.sum(a * a) * np.sum(b * b))
+        corr = float(np.sum(a * b) / denom) if denom > 1e-12 else 0.0
+        return (1.0 - corr) / 2.0
+    if metric == "intersection":
+        return float(1.0 - np.sum(np.minimum(h1, h2)))
+    raise ValueError(f"unknown metric {metric}")
+
+
+# --------------------------------------------------------------------------
+# A track = one object we are following
+# --------------------------------------------------------------------------
+class Track:
+    def __init__(self, bbox, hist):
+        self.id = None                 # real ID is given only when confirmed
+        self.bbox = bbox               # (x, y, w, h)
+        self.centroid = self._center(bbox)
+        self.start_centroid = self.centroid
+        self.hist = hist
+        self.vel = np.zeros(2)         # pixels per frame
+        self.hits = 1                  # consecutive matches
+        self.real_hits = 1             # matches with a REAL blob (not a virtual one)
+        self.virtual_run = 0           # frames in a row held alive by merge splitting
+        self.misses = 0                # consecutive misses
+        self.confirmed = False
+        self.matched_now = True
+
+    @staticmethod
+    def _center(b):
+        return np.array([b[0] + b[2] / 2.0, b[1] + b[3] / 2.0])
+
+    def predicted_centroid(self, use_prediction):
+        """Where we expect the object to be now (REFINE stage)."""
+        if not use_prediction:
+            return self.centroid
+        return self.centroid + self.vel * min(self.misses + 1, 10)
+
+    def update(self, det, hist_dist, cfg):
+        new_c = self._center(det["bbox"])
+        frames = self.misses + 1
+        self.vel = 0.5 * self.vel + 0.5 * (new_c - self.centroid) / frames
+        self.bbox, self.centroid = det["bbox"], new_c
+        if hist_dist < 0.5:  # only learn the color when the match looks trustworthy
+            self.hist = (1 - cfg.hist_update) * self.hist + cfg.hist_update * det["hist"]
+        self.hits += 1
+        if det.get("merged"):
+            self.virtual_run += 1
+        else:
+            self.virtual_run = 0
+            self.real_hits += 1
+        self.misses = 0
+        self.matched_now = True
+
+
+# --------------------------------------------------------------------------
+# The tracker
+# --------------------------------------------------------------------------
+class Tracker:
+    def __init__(self, cfg=None):
+        self.cfg = cfg or Config()
+        self.tracks = []
+        self.next_id = 1
+        self.frame_idx = 0
+        self.bg = None            # float32 background (running average)
+        self.prev = None          # previous gray frame (frame differencing)
+        self.recent_lost = []     # (frame_idx, last centroid) of retired tracks
+        # statistics shown on the dashboard
+        self.frames_with_detection = 0
+        self.suspected_switches = 0   # live PROXY for ID switches (no ground truth)
+        self.last_mask = None
+        self.last_detections = []
+        self.prev_bright = None   # mean brightness of the previous frame (to spot a lamp switch)
+        self.light_event_left = 0 # frames left of fast background re-learning after a lamp switch
+
+    # ---------------------------- 1. DETECT ----------------------------
+    def detect(self, frame):
+        c = self.cfg
+        img = frame
+        if c.smooth_order == "before":
+            img = cv2.GaussianBlur(frame, (c.blur_ksize, c.blur_ksize), 0)
+        g = img.astype(np.float32)                # work in color: a red shirt can have the
+                                                  # same gray level as the wall behind it
+
+        if self.bg is None:                       # very first frame: just learn it
+            self.bg, self.prev = g.copy(), g.copy()
+            self.last_mask = np.zeros(frame.shape[:2], np.uint8)
+            return []
+
+        ref = self.bg if c.bg_method == "running_avg" else self.prev
+        g_cmp = g
+        if c.compensate_lighting:                 # lamp / camera auto-exposure changes ALL pixels
+            a = g[::8, ::8].reshape(-1, 3)        # (look at every 8th pixel to stay fast)
+            b = ref[::8, ::8].reshape(-1, 3)
+            if c.lighting_mode == "gain":         # exposure is a MULTIPLICATION: bright areas
+                gain = np.clip(np.median(a / (b + 1.0), axis=0), 0.5, 2.0)   # change the most
+                g_cmp = g / gain
+            else:                                 # "shift": exposure treated as an ADDITION
+                g_cmp = g - np.median(a - b, axis=0)
+        diff = np.abs(g_cmp - ref).max(axis=2)    # biggest change over B, G, R
+
+        # LAMP SWITCH: the mean brightness jumps a lot from ONE frame to the next. The old background
+        # is now useless, and the camera's auto-exposure needs ~2 s to settle, so for the next
+        # light_event_frames frames we re-learn the background fast everywhere (see below).
+        bright = float(g[::8, ::8].mean())
+        if self.prev_bright is not None and c.light_event_frames > 0:
+            jump = bright / (self.prev_bright + 1.0)
+            if jump > 1 + c.light_jump or jump < 1 / (1 + c.light_jump):
+                self.light_event_left = c.light_event_frames
+        self.prev_bright = bright
+        in_event = self.light_event_left > 0
+        self.light_event_left = max(0, self.light_event_left - 1)
+        diff = np.clip(diff, 0, 255).astype(np.uint8)
+        if c.smooth_order == "after":
+            diff = cv2.GaussianBlur(diff, (c.blur_ksize, c.blur_ksize), 0)
+
+        _, mask = cv2.threshold(diff, c.diff_thresh, 255, cv2.THRESH_BINARY)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))    # remove specks
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))  # fill gaps
+        self.last_mask = mask
+
+        # keep the background models up to date
+        if c.bg_method == "running_avg":      # learn slowly where something is moving
+            rate = np.where(mask > 0, c.bg_alpha_fg, c.bg_alpha).astype(np.float32)[..., None]
+            if in_event:                      # lamp just switched: forget the old light quickly
+                rate = np.float32(c.light_event_alpha)
+            self.bg += rate * (g - self.bg)
+        self.prev = g.copy()
+
+        # a huge change = whole scene lit differently -> relearn background, skip frame
+        if np.count_nonzero(mask) > 0.5 * mask.size:
+            self.bg = g.copy()
+            return []
+
+        if c.color_filter == "white":             # keep only white-looking moving pixels
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            white = cv2.inRange(hsv, (0, 0, c.white_v_min), (180, c.white_s_max, 255))
+            mask = cv2.bitwise_and(mask, white)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+            self.last_mask = mask
+
+        h_img, w_img = mask.shape
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        dets = []
+        check_ghosts = c.remove_ghosts and not in_event   # (in a lamp switch every edge changes)
+        if check_ghosts:
+            e_now, e_bg = self._edges(g), self._edges(self.bg)
+        for cnt in contours:
+            area = cv2.contourArea(cnt)
+            if area < c.min_area or area > c.max_area_frac * w_img * h_img:
+                continue
+            if check_ghosts and self._is_ghost(cnt, e_now, e_bg, g):
+                continue
+            x, y, w, h = cv2.boundingRect(cnt)
+            dets.append({"bbox": (x, y, w, h), "cnt": cnt})
+        return dets
+
+    @staticmethod
+    def _edges(img):
+        """Edge strength (Sobel gradient magnitude) of a color image."""
+        gray = img.mean(axis=2).astype(np.float32)
+        return cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1))
+
+    def _is_ghost(self, cnt, e_now, e_bg, g):
+        """A GHOST is a 'hole' in the background left by an object that was there when the
+        background was learned (e.g. already in view in the first frame) and has since moved.
+        A real object has a sharp outline in the LIVE frame; a ghost's outline is sharp only in
+        the BACKGROUND image. If so, copy the live pixels into the background: the hole heals."""
+        ring = np.zeros(e_now.shape, np.uint8)
+        cv2.drawContours(ring, [cnt], -1, 255, 5)          # a 5-px band along the blob outline
+        on = ring > 0
+        if e_bg[on].mean() > self.cfg.ghost_ratio * (e_now[on].mean() + 1.0):
+            blob = np.zeros(e_now.shape, np.uint8)
+            cv2.drawContours(blob, [cnt], -1, 255, -1)
+            self.bg[blob > 0] = g[blob > 0]
+            return True
+        return False
+
+    # --------------------------- 2. REPRESENT ---------------------------
+    def describe(self, frame, dets):
+        """Add a normalised color histogram (over the blob's pixels) to each detection."""
+        c = self.cfg
+        if c.color_space == "hsv":
+            img, ch, rng = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV), [0, 1], [0, 180, 0, 256]
+        elif c.color_space == "lab":
+            img, ch, rng = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB), [1, 2], [0, 256, 0, 256]
+        else:  # "rgb" (OpenCV stores BGR, which is fine: we just need 3 channels)
+            img, ch, rng = frame, [0, 1, 2], [0, 256, 0, 256, 0, 256]
+        bins = [c.hist_bins] * len(ch)
+        for d in dets:
+            x, y, w, h = d["bbox"]
+            blob = np.zeros((h, w), np.uint8)
+            cv2.drawContours(blob, [d["cnt"]], -1, 255, -1, offset=(-x, -y))
+            hist = cv2.calcHist([img[y:y + h, x:x + w]], ch, blob, bins, rng).flatten()
+            total = hist.sum()
+            d["hist"] = hist / total if total > 0 else hist + 1.0 / hist.size
+        return dets
+
+    # ---------------- 2b. SPLIT MERGED BLOBS (occlusion help) ----------------
+    def split_merged_blobs(self, dets):
+        """If one blob swallows 2+ confirmed tracks (arms overlapping), replace it by one
+        'virtual' detection per track at the track's predicted position, so each track keeps
+        its own ID and size instead of one huge box grabbing them all."""
+        if not self.cfg.split_merged:
+            return dets
+        out, claimed = [], set()          # a track may be used by only ONE blob
+        for d in dets:
+            x, y, w, h = d["bbox"]
+            inside = []
+            for t in self.tracks:
+                if (not t.confirmed or id(t) in claimed or t.real_hits < self.cfg.merge_min_hits
+                        or t.virtual_run >= self.cfg.merge_max_frames):
+                    continue                  # only solid tracks, and not held forever
+                pc = t.predicted_centroid(self.cfg.use_prediction)
+                if x <= pc[0] <= x + w and y <= pc[1] <= y + h:   # this track's expected spot is in the blob
+                    inside.append((t, pc))
+            biggest = max((t.bbox[2] * t.bbox[3] for t, _ in inside), default=0)
+            already_merged = any(t.virtual_run > 0 for t, _ in inside)
+            # start splitting only if the blob is clearly bigger than one object (a real merge);
+            # keep splitting while the tracks are already in merged state
+            if len(inside) >= 2 and (already_merged or w * h >= 1.1 * biggest):
+                for t, pc in inside:
+                    claimed.add(id(t))
+                    tw, th = t.bbox[2], t.bbox[3]
+                    out.append({"bbox": (int(pc[0] - tw / 2), int(pc[1] - th / 2), tw, th),
+                                "hist": t.hist.copy(), "cnt": d["cnt"], "merged": True})
+            else:
+                out.append(d)
+        return out
+
+    # --------------------------- 3. ASSOCIATE ---------------------------
+    def associate(self, dets, frame_w):
+        """Return (matches, unmatched_track_idx, unmatched_det_idx).
+        matches = list of (track_idx, det_idx, hist_distance)."""
+        c = self.cfg
+        T, D = len(self.tracks), len(dets)
+        if T == 0 or D == 0:
+            return [], list(range(T)), list(range(D))
+
+        gate_px = c.gate_frac * frame_w
+        BIG = 1e6
+        cost = np.full((T, D), BIG)
+        dh = np.zeros((T, D))
+        dist = np.zeros((T, D))
+        for i, t in enumerate(self.tracks):
+            pc = t.predicted_centroid(c.use_prediction)
+            for j, d in enumerate(dets):
+                dist[i, j] = np.linalg.norm(pc - Track._center(d["bbox"]))
+                if c.gate_order == "before" and dist[i, j] > gate_px:
+                    continue                       # too far: skip (histogram not even compared)
+                d_cent = min(dist[i, j] / gate_px, 2.0)
+                if c.use_hist:
+                    dh[i, j] = hist_distance(t.hist, d["hist"], c.metric)
+                    cost[i, j] = c.w_hist * dh[i, j] + (1 - c.w_hist) * d_cent
+                else:
+                    cost[i, j] = d_cent
+        threshold = c.max_cost if c.use_hist else 1.0
+
+        pairs = []
+        if c.assoc == "greedy":
+            order = sorted(((cost[i, j], i, j) for i in range(T) for j in range(D)))
+            used_t, used_d = set(), set()
+            for cst, i, j in order:
+                if cst >= BIG or cst > threshold:
+                    break
+                if i in used_t or j in used_d:
+                    continue
+                pairs.append((i, j)); used_t.add(i); used_d.add(j)
+        else:  # optimal (Hungarian) assignment
+            rows, cols = linear_sum_assignment(cost)
+            pairs = [(i, j) for i, j in zip(rows, cols) if cost[i, j] < BIG and cost[i, j] <= threshold]
+
+        if c.gate_order == "after":                 # gate only AFTER the assignment was chosen
+            pairs = [(i, j) for i, j in pairs if dist[i, j] <= gate_px]
+
+        matches = [(i, j, dh[i, j]) for i, j in pairs]
+        mt, md = {i for i, _, _ in matches}, {j for _, j, _ in matches}
+        return matches, [i for i in range(T) if i not in mt], [j for j in range(D) if j not in md]
+
+    # ------------------------ 4. MANAGE TRACKS --------------------------
+    def manage(self, dets, matches, un_t, un_d):
+        c = self.cfg
+        for t in self.tracks:
+            t.matched_now = False
+        for i, j, dh in matches:
+            t = self.tracks[i]
+            t.update(dets[j], dh, c)
+            if not t.confirmed and t.hits >= c.confirm_hits:
+                self._confirm(t)
+        survivors = []
+        for i in un_t:
+            t = self.tracks[i]
+            t.misses += 1
+            t.hits = 0 if not t.confirmed else t.hits
+            if not t.confirmed:
+                continue                              # tentative + missed = noise, drop it
+            if c.use_retirement and t.misses > c.max_missed:
+                self.recent_lost.append((self.frame_idx, t.centroid.copy()))
+                continue                              # retired
+            survivors.append(t)
+        keep = {i for i, _, _ in matches}
+        self.tracks = [t for k, t in enumerate(self.tracks) if k in keep] + survivors
+        for j in un_d:                                # every unmatched REAL blob starts a tentative track
+            if dets[j].get("merged") or len(self.tracks) >= 30:   # (virtual blobs never do; cap = safety)
+                continue
+            self.tracks.append(Track(dets[j]["bbox"], dets[j]["hist"]))
+        self.recent_lost = [r for r in self.recent_lost if self.frame_idx - r[0] <= 45]
+
+    def _confirm(self, t):
+        t.confirmed = True
+        t.id = self.next_id
+        self.next_id += 1
+        # PROXY for an ID switch: a "new" object appears right where an old track was just retired
+        for k, (_, last_c) in enumerate(self.recent_lost):
+            if np.linalg.norm(last_c - t.start_centroid) < 120:
+                self.suspected_switches += 1
+                self.recent_lost.pop(k)
+                break
+
+    # ------------------------------ one frame ----------------------------
+    def update(self, frame):
+        """Process one BGR frame. Returns list of {'id', 'bbox'} for tracked objects in view."""
+        dets = self.split_merged_blobs(self.describe(frame, self.detect(frame)))
+        self.last_detections = dets
+        matches, un_t, un_d = self.associate(dets, frame.shape[1])
+        self.manage(dets, matches, un_t, un_d)
+        if dets:
+            self.frames_with_detection += 1
+        self.frame_idx += 1
+        return [{"id": t.id, "bbox": [int(v) for v in t.bbox]}
+                for t in self.tracks if t.confirmed and t.matched_now]
+
+    @property
+    def unique_seen(self):
+        return self.next_id - 1
+
+
+# --------------------------------------------------------------------------
+# Headless run on a video file (used by the ablation + evaluation scripts)
+# --------------------------------------------------------------------------
+def run_video(video_path, cfg=None, out_json=None, max_frames=None):
+    """Track a whole clip. Returns {'frames': {idx: [{'id','bbox'}]}, 'stats': {...}}."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"cannot open {video_path}")
+    tr, frames, n, t0 = Tracker(cfg), {}, 0, time.perf_counter()
+    while True:
+        ok, frame = cap.read()
+        if not ok or (max_frames and n >= max_frames):
+            break
+        frames[str(n)] = tr.update(frame)
+        n += 1
+    cap.release()
+    secs = time.perf_counter() - t0
+    result = {"frames": frames,
+              "stats": {"n_frames": n, "seconds": secs, "fps": n / max(secs, 1e-9),
+                        "unique_seen": tr.unique_seen,
+                        "frame_coverage": tr.frames_with_detection / max(n, 1),
+                        "suspected_switches": tr.suspected_switches},
+              "config": asdict(tr.cfg)}
+    if out_json:
+        Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_json).write_text(json.dumps(result))
+    return result
+
+
+# --------------------------------------------------------------------------
+# Tiny OpenCV preview window (handy for debugging, not the main dashboard)
+# --------------------------------------------------------------------------
+def _preview(source, is_cam):
+    cap = open_camera(source) if is_cam else cv2.VideoCapture(str(source))
+    tr, last = Tracker(), time.perf_counter()
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        out = tr.update(frame)
+        now = time.perf_counter()
+        img = draw_tracks(frame, out)
+        cv2.putText(img, f"FPS {1 / max(now - last, 1e-6):.0f}  in view {len(out)}  unique {tr.unique_seen}",
+                    (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+        last = now
+        cv2.imshow("tracker preview (q = quit)", img)
+        if tr.last_mask is not None:
+            cv2.imshow("what the detector sees (white = candidate object)", tr.last_mask)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cam", type=int, help="webcam index, e.g. 0")
+    ap.add_argument("--video", help="path to a video clip")
+    a = ap.parse_args()
+    if a.video:
+        _preview(a.video, False)
+    else:
+        _preview(a.cam if a.cam is not None else 0, True)
