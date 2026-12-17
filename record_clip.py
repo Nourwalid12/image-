@@ -3,6 +3,8 @@ record_clip.py - record one of the 6 scenario clips from your webcam.
 
   python record_clip.py --scenario 1            (records ~25 s into clips/scenario_01_warmup.mp4)
   python record_clip.py --scenario 3 --seconds 30 --cam 1
+  python record_clip.py --out clips/my_test.mp4 --seconds 20   (your own test clip, does NOT touch
+                                                               the 6 scored clips)
 
 Press SPACE to start the 3-second countdown, 'q' to stop early / quit.
 """
@@ -23,18 +25,26 @@ HINTS = {1: "2 objects, good light, no overlap, steady pace",
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--scenario", type=int, required=True, choices=SCENARIOS)
+    ap.add_argument("--scenario", type=int, choices=SCENARIOS)
+    ap.add_argument("--out", help="save to this file instead of a scenario clip")
     ap.add_argument("--seconds", type=int, default=25)
     ap.add_argument("--cam", type=int, default=0)
     a = ap.parse_args()
-    out_path, _ = clip_paths(a.scenario)
+    if a.out:
+        from pathlib import Path
+        out_path = Path(a.out)
+    elif a.scenario:
+        out_path, _ = clip_paths(a.scenario)
+    else:
+        raise SystemExit("Give --scenario N or --out my_clip.mp4")
     out_path.parent.mkdir(exist_ok=True)
 
     cap = open_camera(a.cam)
     if not cap.isOpened():
         raise SystemExit("Could not open the webcam. Try --cam 1, and close other apps using it.")
-    title = f"Scenario {a.scenario}: {SCENARIOS[a.scenario]}"
-    print(title, "-", HINTS[a.scenario], "\nPress SPACE in the preview window to begin.")
+    title = f"Scenario {a.scenario}: {SCENARIOS[a.scenario]}" if a.scenario else f"Test clip: {out_path.name}"
+    hint = HINTS[a.scenario] if a.scenario else "your own test: objects you want to check"
+    print(title, "-", hint, "\nPress SPACE in the preview window to begin.")
 
     # --- preview until SPACE; also measure the real camera frame rate ---
     count, t0, fps = 0, time.time(), 30.0
@@ -47,7 +57,7 @@ def main():
             fps, count, t0 = count / (time.time() - t0), 0, time.time()
         view = frame.copy()
         cv2.putText(view, title, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        cv2.putText(view, HINTS[a.scenario], (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+        cv2.putText(view, hint, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
         cv2.putText(view, "SPACE = start   q = quit", (10, 460), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
         cv2.imshow("record", view)
         k = cv2.waitKey(1) & 0xFF

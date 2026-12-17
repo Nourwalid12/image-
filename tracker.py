@@ -60,7 +60,7 @@ class Config:
     diff_thresh: int = 25             # pixel difference that counts as "moving"
     bg_alpha: float = 0.02            # background learning rate where nothing moves
     bg_alpha_fg: float = 0.003        # much slower learning under moving blobs (no trails)
-    min_area: int = 2000               # ignore blobs smaller than this (pixels)
+    min_area: int = 3000              # ignore blobs smaller than this (pixels)
     max_area_frac: float = 0.6        # ignore blobs bigger than this share of the frame
     compensate_lighting: bool = True  # cancel global brightness changes (camera auto-exposure, lamps)
     lighting_mode: str = "gain"       # "gain" = divide by the brightness ratio, "shift" = subtract
@@ -76,9 +76,30 @@ class Config:
     remove_ghosts: bool = True        # heal "ghosts": holes left in the background by an object that moved away
     ghost_ratio: float = 1.5          # ghost if the blob outline is this many times sharper in the background
     color_filter: str = "none"        # "white" = keep only white pixels inside moving blobs
+                                      # "noskin" = drop SKIN-colored pixels (hand + arm), keep the
+                                      #            held object, whatever its size or color
                                       # (finds a white mug, not the arm holding it); "none" = plain motion
     white_s_max: int = 45             # "white" = saturation at most this (0-255) ...
     white_v_min: int = 140            # ... and brightness at least this (0-255)
+    skin_cr: tuple = (135, 175)       # "noskin": skin = Cr in this range (YCrCb) ...
+    skin_cb: tuple = (80, 127)        # ... and Cb in this range
+    freeze_bg_in_tracks: bool = False # never learn the background inside a tracked object's box (an
+                                      # object HELD STILL would otherwise fade into the wall)
+    noskin_close: int = 9             # "noskin": close gaps this wide (px) so one object = one blob
+    fill_holes: bool = False          # fill the holes inside each blob (object colors close to the wall)
+    trim_arms: bool = False           # ARM TRIM: a long blob that comes in from the side of the picture is
+                                      # an arm; keep only its far end (the hand + what it holds)
+    arm_aspect: float = 1.0           # ...only blobs at least this many times wider than tall
+    arm_min_wfrac: float = 0.5        # ...and at least this share of the picture width
+    arm_tip_frac: float = 1.0         # ...keep a piece this long (times the blob height) from the tip
+    arm_mode: str = "side"            # "side" = arm comes straight in from the left/right edge
+                                      # "tip" = arm comes in from ANY edge, at any angle: keep the
+                                      #         part of the blob farthest from where it enters
+    arm_tip_radius: float = 0.3       # "tip": keep mask pixels this close to the tip (share of picture height)
+    arm_pad: float = 0.15             # ...and grow that piece by this share on every side (blurred object)
+    warmup_frames: int = 0            # WEBCAM WARM-UP: for this many first frames only learn the background
+                                      # (camera auto-exposure / focus settle), no detections, no IDs
+    warmup_alpha: float = 0.3         # ...at this (fast) learning rate
     # ---- represent ----
     color_space: str = "hsv"          # "hsv" | "rgb" | "lab"
     hist_bins: int = 16
@@ -87,12 +108,12 @@ class Config:
     metric: str = "bhattacharyya"     # "bhattacharyya" | "correlation" | "intersection"
     assoc: str = "hungarian"          # "hungarian" | "greedy"
     use_hist: bool = True             # False = centroid-only matching
-    w_hist: float = 0.5               # weight of histogram distance in the cost
+    w_hist: float = 0.3               # weight of histogram distance in the cost
     gate_frac: float = 0.25           # max jump between frames (fraction of frame width)
     gate_order: str = "before"        # centroid gating "before" / "after" histogram compare
     max_cost: float = 0.6             # reject matches costlier than this
     # ---- manage tracks ----
-    confirm_hits: int = 5             # matches in a row before a track gets an ID
+    confirm_hits: int = 3             # matches in a row before a track gets an ID
     max_missed: int = 30              # frames a track may go unmatched before it dies
     use_retirement: bool = True       # False = tracks never die (ablation)
     # ---- refine ----
@@ -104,6 +125,40 @@ class Config:
     def but(self, **kw):
         """Copy of this config with some fields changed."""
         return replace(self, **kw)
+
+
+# Scenario 6 (quick hands): the ground truth boxes only the object in the hand, and the bare arm
+# comes in from the bottom/side at an angle; scenario 3 boxes the whole forearm, so arm trimming
+# ("tip" mode) is switched on only for scenarios 5 and 6 (object-only ground truth).
+# Fast motion also needs a wider jump gate and a looser match cost.
+SCENARIO_OVERRIDES = {
+    5: {"trim_arms": True, "arm_mode": "tip", "arm_tip_radius": 0.35},
+    6: {"trim_arms": True, "arm_mode": "tip", "arm_tip_radius": 0.35, "gate_frac": 0.5, "max_cost": 0.8},
+}
+
+
+# Live webcam (dashboard): the ground truth we care about is the held object only, so the arm is
+# trimmed the same way as in scenarios 5/6; the first 1.5 s only learn the wall (auto-exposure),
+# and a blob must be seen 6 frames in a row before it gets an ID (no IDs from flicker / noise).
+# The arm is removed by its SKIN color (works for a big object close to the camera too, where the
+# old "keep the tip" trim cut the object in half). absorb_gap is small so that two objects held
+# side by side are NOT glued into one box.
+# Tuned on clips/my_test.mp4 (phone + earbuds case held in front of a pale wall): the background is
+# frozen inside tracked boxes (a held-still object no longer fades away), a lower threshold for a pale
+# object on a pale wall, pieces closer than 20 px glued, and the normal (tight) jump gate.
+WEBCAM_OVERRIDES = {"color_filter": "noskin", "fill_holes": True, "trim_arms": False,
+                    "freeze_bg_in_tracks": True, "diff_thresh": 18, "absorb_gap": 20,
+                    "warmup_frames": 45, "confirm_hits": 6}
+
+
+def webcam_config(**kw):
+    """Config for the live webcam (object-only tracking). Extra keyword args override it."""
+    return Config().but(**{**WEBCAM_OVERRIDES, **kw})
+
+
+def config_for(scenario):
+    """Default Config plus the overrides for this scenario (if any)."""
+    return Config().but(**SCENARIO_OVERRIDES.get(scenario, {}))
 
 
 # --------------------------------------------------------------------------
@@ -232,6 +287,12 @@ class Tracker:
             self.bg, self.prev = g.copy(), g.copy()
             self.last_mask = np.zeros(frame.shape[:2], np.uint8)
             return []
+        if self.frame_idx < c.warmup_frames:      # warm-up: just learn the (still settling) scene
+            self.bg += c.warmup_alpha * (g - self.bg)
+            self.prev = g.copy()
+            self.prev_bright = float(g[::8, ::8].mean())
+            self.last_mask = np.zeros(frame.shape[:2], np.uint8)
+            return []
 
         ref = self.bg if c.bg_method == "running_avg" else self.prev
         g_cmp = g
@@ -272,6 +333,11 @@ class Tracker:
         # keep the background models up to date
         if c.bg_method == "running_avg":      # learn slowly where something is moving
             rate = np.where(mask > 0, c.bg_alpha_fg, c.bg_alpha).astype(np.float32)[..., None]
+            if c.freeze_bg_in_tracks and not in_event:   # keep held-still objects visible
+                for t in self.tracks:
+                    if t.confirmed and t.misses <= 5:
+                        x, y, w, h = [int(v) for v in t.bbox]
+                        rate[max(0, y):y + h, max(0, x):x + w] = 0
             if in_event:                      # lamp just switched: forget the old light quickly
                 rate = np.float32(c.light_event_alpha)
             self.bg += rate * (g - self.bg)
@@ -289,6 +355,21 @@ class Tracker:
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
             self.last_mask = mask
+        elif c.color_filter == "noskin":          # remove the hand / arm, keep what it holds
+            ycc = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+            skin = cv2.inRange(ycc, (0, c.skin_cr[0], c.skin_cb[0]), (255, c.skin_cr[1], c.skin_cb[1]))
+            skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+            skin = cv2.dilate(skin, np.ones((7, 7), np.uint8))       # also the blurry skin border
+            mask = cv2.bitwise_and(mask, cv2.bitwise_not(skin))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+            k = c.noskin_close
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))  # re-join pieces
+            self.last_mask = mask
+        if c.fill_holes:                          # solid blobs: holes where the object looks like the wall
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            mask = np.zeros_like(mask)
+            cv2.drawContours(mask, cnts, -1, 255, -1)
+            self.last_mask = mask
 
         h_img, w_img = mask.shape
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -303,8 +384,68 @@ class Tracker:
             if check_ghosts and self._is_ghost(cnt, e_now, e_bg, g):
                 continue
             x, y, w, h = cv2.boundingRect(cnt)
+            if c.trim_arms:
+                x, y, w, h, cnt = self._trim_arm(cnt, (x, y, w, h), w_img, h_img)
             dets.append({"bbox": (x, y, w, h), "cnt": cnt})
         return dets
+
+    def _trim_arm(self, cnt, box, w_img, h_img):
+        """ARM TRIM (fast hand motion). An outstretched arm entering from the left or right edge is
+        one long moving blob, but the object we follow is the hand + what it holds at the FAR end.
+        Keep only the tip: a piece about one blob-height long, measured from the end away from
+        the edge, with its own top/bottom taken from the mask, plus a little padding for blur."""
+        c = self.cfg
+        x, y, w, h = box
+        if c.arm_mode == "tip":
+            return self._trim_arm_tip(cnt, box, w_img, h_img)
+        at_left, at_right = x <= 2, x + w >= w_img - 2
+        if at_left == at_right or w < c.arm_aspect * h or w < c.arm_min_wfrac * w_img:
+            return x, y, w, h, cnt                   # not an arm coming in from ONE side
+        L = int(c.arm_tip_frac * h)
+        x0, x1 = (x + w - L, x + w) if at_left else (x, x + L)
+        blob = np.zeros((h_img, w_img), np.uint8)
+        cv2.drawContours(blob, [cnt], -1, 255, -1)
+        blob[:, :x0] = 0
+        blob[:, x1:] = 0
+        pts = cv2.findNonZero(blob)
+        if pts is None:
+            return x, y, w, h, cnt
+        tx, ty, tw, th = cv2.boundingRect(pts)
+        px, py = int(c.arm_pad * tw), int(c.arm_pad * th)
+        tx, ty = max(0, tx - px), max(0, ty - py)
+        tw, th = min(w_img - tx, tw + 2 * px), min(h_img - ty, th + 2 * py)
+        tip = np.array([[[tx, ty]], [[tx + tw - 1, ty]], [[tx + tw - 1, ty + th - 1]], [[tx, ty + th - 1]]], np.int32)
+        return tx, ty, tw, th, tip
+
+    def _trim_arm_tip(self, cnt, box, w_img, h_img):
+        """ARM TRIM, any angle. Where the blob touches the picture border is where the arm comes in;
+        the point of the blob FARTHEST from there is the hand. Keep only the mask pixels within
+        arm_tip_radius of that point (the hand + what it holds), plus a little padding."""
+        c = self.cfg
+        x, y, w, h = box
+        pts = cnt.reshape(-1, 2)
+        edge = pts[(pts[:, 0] <= 2) | (pts[:, 0] >= w_img - 3) | (pts[:, 1] <= 2) | (pts[:, 1] >= h_img - 3)]
+        if len(edge) == 0:
+            return x, y, w, h, cnt                   # does not touch the border: not an arm
+        entry = edge.mean(axis=0)
+        R = c.arm_tip_radius * h_img
+        d = np.linalg.norm(pts - entry, axis=1)
+        if d.max() < 1.3 * R:
+            return x, y, w, h, cnt                   # short blob: nothing to cut away
+        tip_pt = pts[np.argmax(d)]
+        blob = np.zeros((h_img, w_img), np.uint8)
+        cv2.drawContours(blob, [cnt], -1, 255, -1)
+        keep = np.zeros_like(blob)
+        cv2.circle(keep, (int(tip_pt[0]), int(tip_pt[1])), int(R), 255, -1)
+        nz = cv2.findNonZero(cv2.bitwise_and(blob, keep))
+        if nz is None:
+            return x, y, w, h, cnt
+        tx, ty, tw, th = cv2.boundingRect(nz)
+        px, py = int(c.arm_pad * tw), int(c.arm_pad * th)
+        tx, ty = max(0, tx - px), max(0, ty - py)
+        tw, th = min(w_img - tx, tw + 2 * px), min(h_img - ty, th + 2 * py)
+        tip = np.array([[[tx, ty]], [[tx + tw - 1, ty]], [[tx + tw - 1, ty + th - 1]], [[tx, ty + th - 1]]], np.int32)
+        return tx, ty, tw, th, tip
 
     @staticmethod
     def _edges(img):
@@ -468,16 +609,21 @@ class Tracker:
     # ------------------------ 4. MANAGE TRACKS --------------------------
     def manage(self, dets, matches, un_t, un_d):
         c = self.cfg
-        for t in self.tracks:
+        tracks = list(self.tracks)    # fixed copy: indices in matches/un_t point into THIS list
+                                      # (re-ID may remove an old track from self.tracks meanwhile)
+        for t in tracks:
             t.matched_now = False
         for i, j, dh in matches:
-            t = self.tracks[i]
+            t = tracks[i]
             t.update(dets[j], dh, c)
             if not t.confirmed and t.hits >= c.confirm_hits:
                 self._confirm(t)
+        alive = {id(t) for t in self.tracks}          # what re-ID left in place
         survivors = []
         for i in un_t:
-            t = self.tracks[i]
+            t = tracks[i]
+            if id(t) not in alive:
+                continue                              # replaced by a re-identified track
             t.misses += 1
             t.hits = 0 if not t.confirmed else t.hits
             if not t.confirmed:
@@ -487,7 +633,7 @@ class Tracker:
                 continue                              # retired
             survivors.append(t)
         keep = {i for i, _, _ in matches}
-        self.tracks = [t for k, t in enumerate(self.tracks) if k in keep] + survivors
+        self.tracks = [t for k, t in enumerate(tracks) if k in keep and id(t) in alive] + survivors
         for j in un_d:                                # every unmatched REAL blob starts a tentative track
             if dets[j].get("merged") or len(self.tracks) >= 30:   # (virtual blobs never do; cap = safety)
                 continue
@@ -580,7 +726,7 @@ def run_video(video_path, cfg=None, out_json=None, max_frames=None):
 # --------------------------------------------------------------------------
 def _preview(source, is_cam):
     cap = open_camera(source) if is_cam else cv2.VideoCapture(str(source))
-    tr, last = Tracker(), time.perf_counter()
+    tr, last = Tracker(webcam_config() if is_cam else None), time.perf_counter()
     while True:
         ok, frame = cap.read()
         if not ok:

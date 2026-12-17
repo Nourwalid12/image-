@@ -2,14 +2,23 @@
 dashboard_app.py - live Streamlit dashboard for the tracker.
 
 Run it with:   streamlit run dashboard_app.py
-Shows the camera feed with boxes + IDs (one color per ID) and, updated every frame:
+Shows the camera feed with boxes + IDs (one color per ID), the detector mask, and, every frame:
   elapsed time / frame number, processing FPS, objects in view, unique objects seen,
-  frame coverage (%), ID switches (running).
+  frame coverage (%), ID switches (running), detections in this frame.
 Two sources:
   * Webcam           -> live; ID switches = PROXY (a "new" ID appearing where an old one just died)
   * Video file       -> replay; if a ground-truth file exists, ID switches are EXACT (scored vs GT)
+
+Settings live in a form: change them, then press "Apply / Start". Nothing restarts while you drag
+a slider, and the webcam is opened ONCE and reused (re-opening it on every rerun crashed the server).
+
+To CHECK detection quality with real numbers:
+  1. python record_clip.py --out clips/my_test.mp4 --seconds 20     (your own clip, 2 objects)
+  2. python annotate_gt.py --video clips/my_test.mp4                (draw the true boxes, every 10th frame)
+  3. here: "Video file (replay)", path clips/my_test.mp4 -> exact coverage / ID switches / score
 """
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -17,42 +26,69 @@ import cv2
 import streamlit as st
 
 from evaluate_tracking import OnlineScorer
-from tracker import Config, Tracker, draw_tracks, open_camera
+from tracker import Config, Tracker, config_for, draw_tracks, open_camera, webcam_config
 
 st.set_page_config(page_title="Track Challenge", layout="wide")
 st.title("Track Challenge: live multi-object tracker")
 
+
+@st.cache_resource
+def get_camera(index):
+    """Open the webcam once per index and keep it for the whole server life (plus a lock, so two
+    reruns never read from it at the same time)."""
+    return open_camera(index), threading.Lock()
+
+
 # ------------------------------- sidebar --------------------------------
 with st.sidebar:
-    st.header("Source")
-    source = st.radio("Input", ["Webcam", "Video file (replay)"])
-    cam_index = st.number_input("Webcam index", 0, 5, 0) if source == "Webcam" else 0
-    video_path = st.text_input("Video path", "clips/scenario_01_warmup.mp4") \
-        if source != "Webcam" else ""
-    gt_guess = str(Path(video_path).with_suffix(".gt.json")) if video_path else ""
-    gt_path = st.text_input("Ground-truth file (optional)", gt_guess) if source != "Webcam" else ""
-    st.header("Pipeline options")
-    color_space = st.selectbox("Color space", ["hsv", "rgb", "lab"])
-    metric = st.selectbox("Histogram distance", ["bhattacharyya", "correlation", "intersection"])
-    assoc = st.selectbox("Association", ["hungarian", "greedy"])
-    predict = st.checkbox("Constant-velocity prediction", True)
-    white_filter = st.checkbox("White-object filter (detect a white mug, not the arm)", False)
-    c1, c2 = st.columns(2)
-    start = c1.button("Start", type="primary")
-    stop = c2.button("Stop")
+    with st.form("settings"):
+        st.header("Source")
+        source = st.radio("Input", ["Webcam", "Video file (replay)"])
+        cam_index = st.number_input("Webcam index", 0, 5, 0)
+        video_path = st.text_input("Video path (replay)", "clips/scenario_01_warmup.mp4")
+        gt_path = st.text_input("Ground-truth file (replay, empty = <video>.gt.json)", "")
+        scored_cfg = st.checkbox("Scenario clips: use the scored settings (ignore sliders below)", True)
+        st.header("Object only (held objects)")
+        no_skin = st.checkbox("Remove hand / arm by skin color", True,
+                              help="Keeps the held objects, any size. Turn off for the scored clips.")
+        tip_trim = st.checkbox("Old arm trim (keep only the tip)", False,
+                               help="Scenario 5/6 method. Cuts big objects close to the camera in half.")
+        tip_radius = st.slider("Old arm trim: size of the kept piece", 0.15, 0.6, 0.35, 0.05)
+        main_only = st.checkbox("Show only ONE object (the main one)", False,
+                                help="OFF if you want to see 2 objects at the same time.")
+        absorb = st.slider("Glue pieces closer than (px) into one box", 0, 40, 20,
+                           help="Big value = 2 objects side by side become ONE box.")
+        warmup = st.slider("Warm-up frames (learn the wall, no IDs)", 0, 120, 45, 5)
+        confirm = st.slider("Frames before a blob gets an ID", 1, 15, 6)
+        min_area = st.slider("Ignore blobs smaller than (pixels)", 500, 15000, 3000, 500)
+        st.header("Pipeline options")
+        color_space = st.selectbox("Color space", ["hsv", "rgb", "lab"])
+        metric = st.selectbox("Histogram distance", ["bhattacharyya", "correlation", "intersection"])
+        assoc = st.selectbox("Association", ["hungarian", "greedy"])
+        predict = st.checkbox("Constant-velocity prediction", True)
+        white_filter = st.checkbox("White-object filter (white mug only)", False,
+                                   help="A dark or colored object disappears with this on.")
+        show_mask = st.checkbox("Show detector mask (black/white)", True)
+        start = st.form_submit_button("Apply / Start", type="primary")
+    stop = st.button("Stop")
 
 feed_col, info_col = st.columns([3, 1])
-feed = feed_col.empty()
+if show_mask:
+    cam_col, mask_col = feed_col.columns(2)
+    feed, mask_view = cam_col.empty(), mask_col.empty()
+else:
+    feed, mask_view = feed_col.empty(), None
 readout = info_col.empty()
 
 
-def show_readout(t, frame_no, fps, in_view, unique, coverage, switches, exact):
+def show_readout(t, frame_no, fps, in_view, unique, coverage, switches, exact, n_det=0):
     label = "ID switches (exact, vs ground truth)" if exact else "ID switches (live proxy)"
     readout.markdown(
         f"#### Live readout\n"
         f"- **Frame** {frame_no:05d} · **t** = {t:.1f} s\n"
         f"- **FPS:** {fps:.1f}\n"
         f"- **Objects in view:** {in_view}\n"
+        f"- **Blobs found this frame:** {n_det}\n"
         f"- **Unique seen:** {unique}\n"
         f"- **Frame coverage:** {coverage:.0f}%\n"
         f"- **{label}:** {switches}")
@@ -67,34 +103,58 @@ if stop:
 
 if not st.session_state.running:
     show_readout(0, 0, 0, 0, 0, 0, 0, False)
-    st.info("Pick a source in the sidebar and press **Start**.")
+    st.info("Pick a source in the sidebar and press **Apply / Start**.")
     st.stop()
 
 # ------------------------------ the live loop ------------------------------
-cfg = Config(color_space=color_space, metric=metric, assoc=assoc, use_prediction=predict,
-             color_filter="white" if white_filter else "none")
-tracker = Tracker(cfg)
+opts = dict(color_space=color_space, metric=metric, assoc=assoc, use_prediction=predict,
+            min_area=min_area, warmup_frames=warmup, confirm_hits=confirm, absorb_gap=absorb)
+if no_skin or tip_trim:        # object-only mode (live webcam preset)
+    cfg = webcam_config(**opts)
+    cfg = cfg.but(color_filter="noskin" if no_skin else "none", trim_arms=tip_trim,
+                  arm_mode="tip", arm_tip_radius=tip_radius)
+else:
+    cfg = Config(**opts)
+if white_filter:
+    cfg = cfg.but(color_filter="white")
 is_cam = source == "Webcam"
-cap = open_camera(int(cam_index)) if is_cam else cv2.VideoCapture(video_path)
+stem = Path(video_path).name
+if not is_cam and scored_cfg and stem.startswith("scenario_0") and stem[10:11].isdigit():
+    cfg = config_for(int(stem[10]))      # exactly what the 6-scenario evaluation uses
+tracker = Tracker(cfg)
+
+is_cam = source == "Webcam"
+if is_cam:
+    cap, lock = get_camera(int(cam_index))
+    if not cap.isOpened():                 # a broken handle: drop it so the next try re-opens
+        get_camera.clear()
+else:
+    cap, lock = cv2.VideoCapture(video_path), threading.Lock()
 if not cap.isOpened():
-    st.error("Could not open the source. Check the webcam index / video path.")
+    st.error("Could not open the source. Check the webcam index / video path "
+             "(and close other apps that use the camera).")
     st.session_state.running = False
     st.stop()
 
-src_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+src_fps = (cap.get(cv2.CAP_PROP_FPS) or 30.0) if not is_cam else 30.0
 gt, scorer = {}, None
-if not is_cam and gt_path and Path(gt_path).exists():      # exact scoring in replay mode
-    gt = {int(k): v for k, v in json.loads(Path(gt_path).read_text())["frames"].items()}
+gt_file = gt_path or (str(Path(video_path).with_suffix(".gt.json")) if video_path else "")
+if not is_cam and gt_file and Path(gt_file).exists():      # exact scoring in replay mode
+    gt = {int(k): v for k, v in json.loads(Path(gt_file).read_text())["frames"].items()}
     scorer = OnlineScorer()
 
 t0 = last = time.perf_counter()
 fps, n = 0.0, 0
 try:
     while st.session_state.running:
-        ok, frame = cap.read()
+        with lock:
+            ok, frame = cap.read()
         if not ok:
             break
         outputs = tracker.update(frame)                     # the whole pipeline
+        if main_only and len(outputs) > 1:                  # keep the object followed the longest
+            age = {t.id: t.real_hits for t in tracker.tracks if t.confirmed}
+            outputs = [max(outputs, key=lambda o: age.get(o["id"], 0))]
         if scorer is not None and n in gt:
             scorer.update(gt[n], outputs)
         switches = scorer.id_switches if scorer else tracker.suspected_switches
@@ -105,11 +165,20 @@ try:
         t = (now - t0) if is_cam else n / src_fps
         n += 1
 
-        feed.image(draw_tracks(frame, outputs), channels="BGR")
+        feed.image(draw_tracks(frame, outputs), channels="BGR",
+                   caption="tracked" if mask_view else None)
+        if mask_view is not None and tracker.last_mask is not None:
+            m = cv2.cvtColor(tracker.last_mask, cv2.COLOR_GRAY2BGR)
+            for d in tracker.last_detections:               # yellow = each blob the detector found
+                x, y, w, h = d["bbox"]
+                cv2.rectangle(m, (x, y), (x + w, y + h), (0, 255, 255), 2)
+            mask_view.image(m, channels="BGR", caption="detector mask (white = moving, hand removed)")
         show_readout(t, n, fps, len(outputs), tracker.unique_seen,
-                     100.0 * tracker.frames_with_detection / n, switches, scorer is not None)
+                     100.0 * tracker.frames_with_detection / n, switches, scorer is not None,
+                     len(tracker.last_detections))
 finally:
-    cap.release()
+    if not is_cam:
+        cap.release()                    # the webcam stays open (cached) for the next run
 
 if scorer is not None:
     s = scorer.summary()

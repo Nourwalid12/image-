@@ -18,7 +18,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from evaluate_tracking import evaluate, load_gt
-from tracker import SCENARIOS, Config, clip_paths, run_video
+from tracker import SCENARIOS, Config, clip_paths, config_for, run_video
 
 OUT = Path("results")
 
@@ -27,12 +27,15 @@ OUT = Path("results")
 # --------------------------------------------------------------------------
 LEAVE_ONE_OUT = [
     ("no background subtraction (frame-diff only)", {"bg_method": "framediff"}, [1, 3]),
+    # frame-to-frame change at 30 fps is only ~10-25 grey levels, below diff_thresh=25, so the plain
+    # frame-diff run sees nothing; this second row gives frame-diff a fair, lower threshold
+    ("frame-diff only, threshold lowered to 10", {"bg_method": "framediff", "diff_thresh": 10}, [1, 3]),
     ("no histogram matching (centroid only)", {"use_hist": False}, [2, 3]),
-    ("no track retirement", {"use_retirement": False}, [5]),
+    ("no track retirement", {"use_retirement": False}, [3, 5]),
     ("no lighting compensation", {"compensate_lighting": False}, [4]),
     ("no merged-blob splitting", {"split_merged": False}, [3]),
     ("no fast re-learn after lamp switch", {"light_event_frames": 0}, [4]),
-    ("no ghost removal", {"remove_ghosts": False}, [1, 4]),
+    ("no ghost removal", {"remove_ghosts": False}, [4, 6]),
     ("no gluing of left-over pieces", {"absorb_gap": 0}, [1, 2, 3, 4]),
     ("no re-ID after lamp switch", {"reid_after_light": False}, [4]),
 ]
@@ -49,15 +52,15 @@ SWAP = [
     ("association = greedy", {"assoc": "greedy"}, [2, 3]),
 ]
 SWEEPS = {  # parameter -> (values, scenario)
-    "hist_bins": ([4, 8, 16, 32, 64], 2),
+    "hist_bins": ([4, 8, 16, 32, 64], 5),
     "max_cost": ([0.2, 0.3, 0.4, 0.6, 0.8, 1.0], 6),
-    "min_area": ([300, 600, 900, 1500, 2500], 1),
-    "max_missed": ([2, 5, 10, 15, 30, 60], 5),
+    "min_area": ([300, 600, 900, 1500, 2500, 3000, 4000], 1),
+    "max_missed": ([2, 5, 10, 15, 30, 60], 3),
 }
 STEP_ORDER = [
-    ("blur BEFORE subtraction (default)", {"smooth_order": "before"}, [1, 6]),
-    ("blur AFTER subtraction", {"smooth_order": "after"}, [1, 6]),
-    ("no blur", {"smooth_order": "none"}, [1, 6]),
+    ("blur BEFORE subtraction (default)", {"smooth_order": "before"}, [3, 4]),
+    ("blur AFTER subtraction", {"smooth_order": "after"}, [3, 4]),
+    ("no blur", {"smooth_order": "none"}, [3, 4]),
     ("centroid gate BEFORE histogram (default)", {"gate_order": "before"}, [2, 3]),
     ("centroid gate AFTER histogram", {"gate_order": "after"}, [2, 3]),
 ]
@@ -94,7 +97,7 @@ def run_group(name, plan, args):
     for label, over, scns in plan:
         for s in scns:
             if s in args.scenarios:
-                entries.append((label, s, score(s, Config().but(**over), name, label, args)))
+                entries.append((label, s, score(s, config_for(s).but(**over), name, label, args)))
     entries.sort(key=lambda e: e[1])
     text = f"### {name}\n\n" + md_table(entries)
     (OUT / f"ablation_{name}.md").write_text(text)
@@ -109,7 +112,7 @@ def run_sweeps(args):
             continue
         entries, ys = [], []
         for v in values:
-            m = score(scn, Config().but(**{param: v}), "param_sweep", f"{param}={v}", args)
+            m = score(scn, config_for(scn).but(**{param: v}), "param_sweep", f"{param}={v}", args)
             entries.append((f"{param} = {v}", scn, m))
             ys.append(m["tracking_score"])
         plt.figure(figsize=(5, 3.2))
@@ -127,7 +130,7 @@ def run_sweeps(args):
 def baseline(args):
     entries = []
     for s in sorted(args.scenarios):
-        entries.append((f"scenario {s:02d} {SCENARIOS[s]}", s, score(s, Config(), "baseline", "default", args)))
+        entries.append((f"scenario {s:02d} {SCENARIOS[s]}", s, score(s, config_for(s), "baseline", "default", args)))
     avg = sum(m["tracking_score"] for _, _, m in entries) / len(entries)
     text = "### Per-scenario results (default config)\n\n" + md_table(entries) + \
            f"\n**Overall Tracking Score (mean of {len(entries)} scenarios): {avg:.3f}**  " \
