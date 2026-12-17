@@ -26,7 +26,8 @@ import cv2
 import streamlit as st
 
 from evaluate_tracking import OnlineScorer
-from tracker import Config, Tracker, config_for, draw_tracks, open_camera, webcam_config
+from tracker import (LONG_OCCLUSION, Config, Tracker, config_for, draw_tracks, open_camera,
+                     webcam_config)
 
 st.set_page_config(page_title="Track Challenge", layout="wide")
 st.title("Track Challenge: live multi-object tracker")
@@ -66,6 +67,8 @@ with st.sidebar:
         metric = st.selectbox("Histogram distance", ["bhattacharyya", "correlation", "intersection"])
         assoc = st.selectbox("Association", ["hungarian", "greedy"])
         predict = st.checkbox("Constant-velocity prediction", True)
+        long_occ = st.checkbox("Long occlusions (keep IDs while hidden up to ~6 s)", False,
+                               help="Bonus: prediction runs for the whole gap, edge velocity, growing gate.")
         white_filter = st.checkbox("White-object filter (white mug only)", False,
                                    help="A dark or colored object disappears with this on.")
         show_mask = st.checkbox("Show detector mask (black/white)", True)
@@ -121,6 +124,8 @@ is_cam = source == "Webcam"
 stem = Path(video_path).name
 if not is_cam and scored_cfg and stem.startswith("scenario_0") and stem[10:11].isdigit():
     cfg = config_for(int(stem[10]))      # exactly what the 6-scenario evaluation uses
+if long_occ:
+    cfg = cfg.but(**LONG_OCCLUSION)
 tracker = Tracker(cfg)
 
 is_cam = source == "Webcam"

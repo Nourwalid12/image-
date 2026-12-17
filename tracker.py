@@ -118,6 +118,13 @@ class Config:
     use_retirement: bool = True       # False = tracks never die (ablation)
     # ---- refine ----
     use_prediction: bool = True       # constant-velocity position prediction
+    pred_horizon: int = 10            # predict at most this many frames ahead (then the guess stops moving)
+    gate_grow: float = 0.0            # LONG OCCLUSION: the jump gate grows by this share of the frame
+                                      # width for every frame the track is unseen (uncertainty grows)
+    vel_guard: bool = False           # LONG OCCLUSION: learn the velocity from the box EDGE that moved most,
+                                      # not the centre (half behind an occluder the visible centre moves at
+                                      # half speed, so the prediction would fall short)
+    exit_kill: bool = False           # retire a lost track as soon as its prediction leaves the picture
     split_merged: bool = True         # when 2 tracks merge into 1 blob, keep both tracks alive
     merge_min_hits: int = 15          # ...but only tracks seen for real at least this many frames
     merge_max_frames: int = 400        # ...and for at most this many frames in a row (then let it die)
@@ -149,6 +156,12 @@ SCENARIO_OVERRIDES = {
 WEBCAM_OVERRIDES = {"color_filter": "noskin", "fill_holes": True, "trim_arms": False,
                     "freeze_bg_in_tracks": True, "diff_thresh": 18, "absorb_gap": 20,
                     "warmup_frames": 45, "confirm_hits": 6}
+
+
+# BONUS (motion prediction): settings that keep an object's ID through occlusions of several seconds
+# (see run_occlusion_test.py / results/occlusion_test.md). Not used by the 6 scored scenarios.
+LONG_OCCLUSION = {"max_missed": 200, "pred_horizon": 1000, "gate_grow": 0.004,
+                  "vel_guard": True, "exit_kill": True}
 
 
 def webcam_config(**kw):
@@ -229,16 +242,28 @@ class Track:
     def _center(b):
         return np.array([b[0] + b[2] / 2.0, b[1] + b[3] / 2.0])
 
-    def predicted_centroid(self, use_prediction):
+    def predicted_centroid(self, use_prediction, horizon=10):
         """Where we expect the object to be now (REFINE stage)."""
         if not use_prediction:
             return self.centroid
-        return self.centroid + self.vel * min(self.misses + 1, 10)
+        return self.centroid + self.vel * min(self.misses + 1, horizon)
 
     def update(self, det, hist_dist, cfg):
         new_c = self._center(det["bbox"])
         frames = self.misses + 1
-        self.vel = 0.5 * self.vel + 0.5 * (new_c - self.centroid) / frames
+        step = (new_c - self.centroid) / frames
+        if cfg.vel_guard and self.misses == 0:
+            # EDGE VELOCITY: while an object slides behind an occluder (or out from behind it) one edge
+            # of its box is stuck at the occluder and the box centre moves at only HALF the speed. The
+            # free edge still moves at the true speed, so per axis use the edge that moved the most.
+            (x0, y0, w0, h0), (x1, y1, w1, h1) = self.bbox, det["bbox"]
+            def axis(lo, hi, size_change):      # lo, hi = how far the two edges moved on one axis
+                if abs(size_change) < 1:
+                    return (lo + hi) / 2        # same size: both edges free, plain centre motion
+                return max((lo, hi), key=abs)   # size changed: one edge is stuck, use the free one
+            step = np.array([axis(x1 - x0, (x1 + w1) - (x0 + w0), w1 - w0),
+                             axis(y1 - y0, (y1 + h1) - (y0 + h0), h1 - h0)], float)
+        self.vel = 0.5 * self.vel + 0.5 * step
         self.bbox, self.centroid = det["bbox"], new_c
         if hist_dist < 0.5:  # only learn the color when the match looks trustworthy
             self.hist = (1 - cfg.hist_update) * self.hist + cfg.hist_update * det["hist"]
@@ -268,6 +293,7 @@ class Tracker:
         self.frames_with_detection = 0
         self.suspected_switches = 0   # live PROXY for ID switches (no ground truth)
         self.last_mask = None
+        self.frame_shape = None
         self.last_detections = []
         self.reid_pool = []       # (id, hue histogram) of solid tracks when the lamp switched
         self.reid_until = -1      # frame index until which the pool may be used
@@ -503,7 +529,7 @@ class Tracker:
                 if (not t.confirmed or id(t) in claimed or t.real_hits < self.cfg.merge_min_hits
                         or t.virtual_run >= self.cfg.merge_max_frames):
                     continue                  # only solid tracks, and not held forever
-                pc = t.predicted_centroid(self.cfg.use_prediction)
+                pc = t.predicted_centroid(self.cfg.use_prediction, self.cfg.pred_horizon)
                 if x <= pc[0] <= x + w and y <= pc[1] <= y + h:   # this track's expected spot is in the blob
                     inside.append((t, pc))
             biggest = max((t.bbox[2] * t.bbox[3] for t, _ in inside), default=0)
@@ -535,12 +561,13 @@ class Tracker:
         dh = np.zeros((T, D))
         dist = np.zeros((T, D))
         for i, t in enumerate(self.tracks):
-            pc = t.predicted_centroid(c.use_prediction)
+            pc = t.predicted_centroid(c.use_prediction, c.pred_horizon)
             for j, d in enumerate(dets):
                 dist[i, j] = np.linalg.norm(pc - Track._center(d["bbox"]))
-                if c.gate_order == "before" and dist[i, j] > gate_px:
+                g_px = gate_px + c.gate_grow * frame_w * t.misses   # (gate_grow = 0: fixed gate)
+                if c.gate_order == "before" and dist[i, j] > g_px:
                     continue                       # too far: skip (histogram not even compared)
-                d_cent = min(dist[i, j] / gate_px, 2.0)
+                d_cent = min(dist[i, j] / g_px, 2.0)
                 if c.use_hist:
                     dh[i, j] = hist_distance(t.hist, d["hist"], c.metric)
                     cost[i, j] = c.w_hist * dh[i, j] + (1 - c.w_hist) * d_cent
@@ -563,7 +590,8 @@ class Tracker:
             pairs = [(i, j) for i, j in zip(rows, cols) if cost[i, j] < BIG and cost[i, j] <= threshold]
 
         if c.gate_order == "after":                 # gate only AFTER the assignment was chosen
-            pairs = [(i, j) for i, j in pairs if dist[i, j] <= gate_px]
+            pairs = [(i, j) for i, j in pairs
+                     if dist[i, j] <= gate_px + c.gate_grow * frame_w * self.tracks[i].misses]
 
         matches = [(i, j, dh[i, j]) for i, j in pairs]
         mt, md = {i for i, _, _ in matches}, {j for _, j, _ in matches}
@@ -595,8 +623,8 @@ class Tracker:
                 if (x1 - x0) * (y1 - y0) > c.absorb_max_frac * frame_area:
                     continue                                   # would be far too big
                 others = [t for n, t in enumerate(self.tracks) if t.confirmed and n != i and
-                          x0 <= t.predicted_centroid(c.use_prediction)[0] <= x1 and
-                          y0 <= t.predicted_centroid(c.use_prediction)[1] <= y1]
+                          x0 <= t.predicted_centroid(c.use_prediction, c.pred_horizon)[0] <= x1 and
+                          y0 <= t.predicted_centroid(c.use_prediction, c.pred_horizon)[1] <= y1]
                 if others:
                     continue                                   # another object is in there
                 dets[k]["bbox"] = (x0, y0, x1 - x0, y1 - y0)
@@ -628,6 +656,12 @@ class Tracker:
             t.hits = 0 if not t.confirmed else t.hits
             if not t.confirmed:
                 continue                              # tentative + missed = noise, drop it
+            if c.exit_kill and self.frame_shape is not None:
+                px, py = t.predicted_centroid(c.use_prediction, c.pred_horizon)
+                fh, fw = self.frame_shape
+                if not (0 <= px < fw and 0 <= py < fh):
+                    self.recent_lost.append((self.frame_idx, t.centroid.copy()))
+                    continue                          # predicted out of the picture: it left
             if c.use_retirement and t.misses > c.max_missed:
                 self.recent_lost.append((self.frame_idx, t.centroid.copy()))
                 continue                              # retired
@@ -675,6 +709,7 @@ class Tracker:
     # ------------------------------ one frame ----------------------------
     def update(self, frame):
         """Process one BGR frame. Returns list of {'id', 'bbox'} for tracked objects in view."""
+        self.frame_shape = frame.shape[:2]
         dets = self.split_merged_blobs(self.describe(frame, self.detect(frame)))
         self.last_detections = dets
         matches, un_t, un_d = self.associate(dets, frame.shape[1])
