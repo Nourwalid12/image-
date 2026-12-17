@@ -73,6 +73,15 @@ class Config:
     reid_min_hits: int = 50           # ...only for tracks that were followed this long before
     reid_max_dist: float = 0.65       # ...and only if the hue histograms are this similar (0..1)
     reid_window: int = 90             # ...for this many frames after the light has settled
+    reid_pos_frac: float = 0.0        # LIVE WEBCAM: also give the old ID back by POSITION: a new track that
+                                      # starts within this share of the frame width of where an old one was
+                                      # last seen (0 = off). In the dark the hue is too noisy to trust, but
+                                      # a held object barely moves while the light switches.
+    light_settle: int = 0             # LIVE WEBCAM: give NO new ID until this many frames after a lamp switch
+                                      # ended (the background is still settling: objects come back in pieces)
+    reid_keep_pool: bool = False      # LIVE WEBCAM: a second switch (light back ON) ADDS to the remembered
+                                      # objects instead of replacing them, so the IDs from before the light
+                                      # went OFF can still come back
     remove_ghosts: bool = True        # heal "ghosts": holes left in the background by an object that moved away
     ghost_ratio: float = 1.5          # ghost if the blob outline is this many times sharper in the background
     color_filter: str = "none"        # "white" = keep only white pixels inside moving blobs
@@ -162,7 +171,9 @@ SCENARIO_OVERRIDES = {
 # object on a pale wall, pieces closer than 20 px glued, and the normal (tight) jump gate.
 WEBCAM_OVERRIDES = {"color_filter": "noskin", "fill_holes": True, "trim_arms": False,
                     "freeze_bg_in_tracks": True, "diff_thresh": 18, "absorb_gap": 20,
-                    "warmup_frames": 45, "confirm_hits": 6, "merge_contained": True}
+                    "warmup_frames": 45, "confirm_hits": 6, "merge_contained": True,
+                    "reid_pos_frac": 0.2, "reid_keep_pool": True, "reid_window": 300, "reid_min_hits": 20,
+                    "light_settle": 30}
 
 
 # BONUS (motion prediction): settings that keep an object's ID through occlusions of several seconds
@@ -303,6 +314,8 @@ class Tracker:
         self.frame_shape = None
         self.last_detections = []
         self.reid_pool = []       # (id, hue histogram) of solid tracks when the lamp switched
+        self.reid_where = {}      # id -> last centroid of that track (position re-ID)
+        self.light_quiet_from = -1  # no new IDs before this frame (light_settle)
         self.reid_until = -1      # frame index until which the pool may be used
         self.prev_bright = None   # mean brightness of the previous frame (to spot a lamp switch)
         self.light_event_left = 0 # frames left of fast background re-learning after a lamp switch
@@ -347,10 +360,16 @@ class Tracker:
             jump = bright / (self.prev_bright + 1.0)
             if jump > 1 + c.light_jump or jump < 1 / (1 + c.light_jump):
                 if self.light_event_left == 0 and c.reid_after_light:   # remember who was here
-                    self.reid_pool = [(t.id, hue_hist(t.hist)) for t in self.tracks
-                                      if t.confirmed and t.real_hits >= c.reid_min_hits]
+                    solid = [t for t in self.tracks if t.confirmed and t.real_hits >= c.reid_min_hits]
+                    new = [(t.id, hue_hist(t.hist)) for t in solid]
+                    if c.reid_keep_pool:          # keep the older entries we have not given back yet
+                        new_ids = {i for i, _ in new}
+                        new += [(i, h) for i, h in self.reid_pool if i not in new_ids]
+                    self.reid_pool = new
+                    self.reid_where.update({t.id: t.centroid.copy() for t in solid})
                 self.light_event_left = c.light_event_frames
                 self.reid_until = self.frame_idx + c.light_event_frames + c.reid_window
+                self.light_quiet_from = self.frame_idx + c.light_event_frames + c.light_settle
         self.prev_bright = bright
         in_event = self.light_event_left > 0
         self.light_event_left = max(0, self.light_event_left - 1)
@@ -662,6 +681,34 @@ class Tracker:
                 left.append(j)
         return left
 
+    def leave_merge(self, dets, matches, un_d, frame_w):
+        """LEAVING A MERGE (live webcam). While two objects overlap, each keeps a 'virtual' box. When
+        they move apart, the one that comes out shows up as a NEW blob, but its track may still be
+        held as a virtual box inside the other object's blob (so it would get a new ID, and a ghost
+        box stays on the other object). If a new, unmatched blob looks like (histogram) a track that
+        is currently virtual and is not too far away, hand that track over to the new blob."""
+        c = self.cfg
+        taken = set()
+        for j in list(un_d):
+            d = dets[j]
+            if d.get("merged"):
+                continue
+            best = None
+            for n, (i, k, dh) in enumerate(matches):
+                t = self.tracks[i]
+                if not dets[k].get("merged") or i in taken:
+                    continue                           # only tracks that are virtual right now
+                h = hist_distance(t.hist, d["hist"], c.metric)
+                dist = np.linalg.norm(t.centroid - Track._center(d["bbox"]))
+                if h <= 0.4 and dist <= 2 * c.gate_frac * frame_w and (best is None or h < best[0]):
+                    best = (h, n, i)
+            if best is not None:
+                h, n, i = best
+                matches[n] = (i, j, h)                 # the track follows its real blob again
+                taken.add(i)
+                un_d.remove(j)
+        return matches, un_d
+
     # ------------------------ 4. MANAGE TRACKS --------------------------
     def manage(self, dets, matches, un_t, un_d):
         c = self.cfg
@@ -672,7 +719,9 @@ class Tracker:
         for i, j, dh in matches:
             t = tracks[i]
             t.update(dets[j], dh, c)
-            if not t.confirmed and t.hits >= c.confirm_hits:
+            settling = c.light_settle > 0 and self.frame_idx < self.light_quiet_from
+            if not t.confirmed and t.hits >= c.confirm_hits and not settling \
+                    and not (c.merge_contained and self._covers_two(t)):
                 self._confirm(t)
         alive = {id(t) for t in self.tracks}          # what re-ID left in place
         survivors = []
@@ -702,6 +751,18 @@ class Tracker:
             self.tracks.append(Track(dets[j]["bbox"], dets[j]["hist"]))
         self.recent_lost = [r for r in self.recent_lost if self.frame_idx - r[0] <= 45]
 
+    def _covers_two(self, t):
+        """True if a NEW track's box holds 2+ known objects: it is the blob of an overlap, not a new
+        object, so it must not get its own ID (that gave a 3rd box on two overlapping cards)."""
+        x, y, w, h = t.bbox
+        n = 0
+        for o in self.tracks:
+            if o is t or not o.confirmed or o.misses > self.cfg.max_missed:
+                continue
+            px, py = o.predicted_centroid(self.cfg.use_prediction, self.cfg.pred_horizon)
+            n += x <= px <= x + w and y <= py <= y + h
+        return n >= 2
+
     def _confirm(self, t):
         t.confirmed = True
         old = self._reidentify(t)
@@ -727,9 +788,14 @@ class Tracker:
         in_use = {x.id for x in self.tracks if x.confirmed and x is not t and x.matched_now}
         best = min(((hist_distance(hue_hist(t.hist), h, "bhattacharyya"), i) for i, h in self.reid_pool
                     if i not in in_use), default=None)
-        if best is None or best[0] > self.cfg.reid_max_dist:
+        old_id = best[1] if best is not None and best[0] <= self.cfg.reid_max_dist else None
+        if self.cfg.reid_pos_frac > 0 and self.frame_shape is not None:   # position: closest old spot
+            near = min(((np.linalg.norm(t.centroid - self.reid_where[i]), i) for i, _ in self.reid_pool
+                        if i not in in_use and i in self.reid_where), default=None)
+            if near is not None and near[0] <= self.cfg.reid_pos_frac * self.frame_shape[1]:
+                old_id = near[1]                      # position wins over a noisy hue in the dark
+        if old_id is None:
             return None
-        old_id = best[1]
         self.reid_pool = [(i, h) for i, h in self.reid_pool if i != old_id]
         self.tracks = [x for x in self.tracks if x.id != old_id]   # drop the lost old copy
         return old_id
@@ -743,6 +809,8 @@ class Tracker:
         matches, un_t, un_d = self.associate(dets, frame.shape[1])
         if self.cfg.absorb_gap > 0:
             un_d = self.absorb_pieces(dets, matches, un_d, frame.shape[0] * frame.shape[1])
+        if self.cfg.merge_contained:
+            matches, un_d = self.leave_merge(dets, matches, un_d, frame.shape[1])
         self.manage(dets, matches, un_t, un_d)
         if dets:
             self.frames_with_detection += 1
