@@ -128,6 +128,13 @@ class Config:
     split_merged: bool = True         # when 2 tracks merge into 1 blob, keep both tracks alive
     merge_min_hits: int = 15          # ...but only tracks seen for real at least this many frames
     merge_max_frames: int = 400        # ...and for at most this many frames in a row (then let it die)
+    merge_contained: bool = False     # OBJECT IN FRONT OF ANOTHER (live webcam): a small object passing in front
+                                      # of a bigger one lies inside the big one's box, so the merged blob is no
+                                      # bigger than the big object alone and the old size test never splits it.
+                                      # With this on: split when both tracks were seen apart in the previous
+                                      # frame, give the real blob to the big object, and keep the hidden one's
+                                      # guess inside the blob (no drifting away); it leaves the merge as soon as
+                                      # another blob is closer to its guess (it came out from behind).
 
     def but(self, **kw):
         """Copy of this config with some fields changed."""
@@ -155,7 +162,7 @@ SCENARIO_OVERRIDES = {
 # object on a pale wall, pieces closer than 20 px glued, and the normal (tight) jump gate.
 WEBCAM_OVERRIDES = {"color_filter": "noskin", "fill_holes": True, "trim_arms": False,
                     "freeze_bg_in_tracks": True, "diff_thresh": 18, "absorb_gap": 20,
-                    "warmup_frames": 45, "confirm_hits": 6}
+                    "warmup_frames": 45, "confirm_hits": 6, "merge_contained": True}
 
 
 # BONUS (motion prediction): settings that keep an object's ID through occlusions of several seconds
@@ -531,15 +538,36 @@ class Tracker:
                     continue                  # only solid tracks, and not held forever
                 pc = t.predicted_centroid(self.cfg.use_prediction, self.cfg.pred_horizon)
                 if x <= pc[0] <= x + w and y <= pc[1] <= y + h:   # this track's expected spot is in the blob
+                    if self.cfg.merge_contained:                 # ...but another blob is closer: it came out
+                        dist = lambda e: np.hypot(*(pc - Track._center(e["bbox"])))
+                        if min(dets, key=dist) is not d:
+                            continue
                     inside.append((t, pc))
             biggest = max((t.bbox[2] * t.bbox[3] for t, _ in inside), default=0)
             already_merged = any(t.virtual_run > 0 for t, _ in inside)
             # start splitting only if the blob is clearly bigger than one object (a real merge);
             # keep splitting while the tracks are already in merged state
-            if len(inside) >= 2 and (already_merged or w * h >= 1.1 * biggest):
+            # fresh merge: all were seen apart last frame, and the smaller ones move RELATIVE to the
+            # biggest (an object passing in front of another). Pieces that move together (a hand
+            # piece next to the object it holds) are one thing and must not be split apart.
+            fresh_merge = False
+            if self.cfg.merge_contained and len(inside) >= 2:
+                big_t = max(inside, key=lambda tp: tp[0].bbox[2] * tp[0].bbox[3])[0]
+                fresh_merge = (all(t.misses == 0 and t.virtual_run == 0 for t, _ in inside)
+                               and all(np.hypot(*(t.vel - big_t.vel)) >= 1.0
+                                       for t, _ in inside if t is not big_t))
+            if len(inside) >= 2 and (already_merged or w * h >= 1.1 * biggest or fresh_merge):
+                front = self.cfg.merge_contained and w * h < 1.1 * biggest
                 for t, pc in inside:
                     claimed.add(id(t))
                     tw, th = t.bbox[2], t.bbox[3]
+                    if front and tw * th == biggest:      # the blob IS the big object: give it the real box
+                        out.append({"bbox": (x, y, w, h), "hist": t.hist.copy(), "cnt": d["cnt"],
+                                    "merged": True})
+                        continue
+                    if self.cfg.merge_contained:          # the hidden one: keep its guess inside the blob
+                        pc = np.array([min(max(pc[0], x + tw / 2), x + w - tw / 2),
+                                       min(max(pc[1], y + th / 2), y + h - th / 2)])
                     out.append({"bbox": (int(pc[0] - tw / 2), int(pc[1] - th / 2), tw, th),
                                 "hist": t.hist.copy(), "cnt": d["cnt"], "merged": True})
             else:
