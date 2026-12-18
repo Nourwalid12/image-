@@ -40,6 +40,17 @@ def get_camera(index):
     return open_camera(index), threading.Lock()
 
 
+# Object-only settings, fixed (they used to be sidebar sliders; these are the same default values).
+# To get the sliders back: use dashboard_app_before_remove_object_section.py
+NO_SKIN = True        # remove hand / arm by skin color
+TIP_TRIM = False      # old arm trim (keep only the tip)
+TIP_RADIUS = 0.35     # old arm trim: size of the kept piece
+MAIN_ONLY = False     # show only ONE object
+ABSORB = 20           # glue pieces closer than this (px) into one box
+WARMUP = 45           # warm-up frames (learn the wall, no IDs)
+CONFIRM = 6           # frames before a blob gets an ID
+MIN_AREA = 3000       # ignore blobs smaller than this (pixels)
+
 # ------------------------------- sidebar --------------------------------
 with st.sidebar:
     with st.form("settings"):
@@ -48,20 +59,7 @@ with st.sidebar:
         cam_index = st.number_input("Webcam index", 0, 5, 0)
         video_path = st.text_input("Video path (replay)", "clips/scenario_01_warmup.mp4")
         gt_path = st.text_input("Ground-truth file (replay, empty = <video>.gt.json)", "")
-        scored_cfg = st.checkbox("Scenario clips: use the scored settings (ignore sliders below)", True)
-        st.header("Object only (held objects)")
-        no_skin = st.checkbox("Remove hand / arm by skin color", True,
-                              help="Keeps the held objects, any size. Turn off for the scored clips.")
-        tip_trim = st.checkbox("Old arm trim (keep only the tip)", False,
-                               help="Scenario 5/6 method. Cuts big objects close to the camera in half.")
-        tip_radius = st.slider("Old arm trim: size of the kept piece", 0.15, 0.6, 0.35, 0.05)
-        main_only = st.checkbox("Show only ONE object (the main one)", False,
-                                help="OFF if you want to see 2 objects at the same time.")
-        absorb = st.slider("Glue pieces closer than (px) into one box", 0, 40, 20,
-                           help="Big value = 2 objects side by side become ONE box.")
-        warmup = st.slider("Warm-up frames (learn the wall, no IDs)", 0, 120, 45, 5)
-        confirm = st.slider("Frames before a blob gets an ID", 1, 15, 6)
-        min_area = st.slider("Ignore blobs smaller than (pixels)", 500, 15000, 3000, 500)
+        scored_cfg = st.checkbox("Scenario clips: use the scored settings (ignore the options below)", True)
         st.header("Pipeline options")
         color_space = st.selectbox("Color space", ["hsv", "rgb", "lab"])
         metric = st.selectbox("Histogram distance", ["bhattacharyya", "correlation", "intersection"])
@@ -111,11 +109,11 @@ if not st.session_state.running:
 
 # ------------------------------ the live loop ------------------------------
 opts = dict(color_space=color_space, metric=metric, assoc=assoc, use_prediction=predict,
-            min_area=min_area, warmup_frames=warmup, confirm_hits=confirm, absorb_gap=absorb)
-if no_skin or tip_trim:        # object-only mode (live webcam preset)
+            min_area=MIN_AREA, warmup_frames=WARMUP, confirm_hits=CONFIRM, absorb_gap=ABSORB)
+if NO_SKIN or TIP_TRIM:        # object-only mode (live webcam preset)
     cfg = webcam_config(**opts)
-    cfg = cfg.but(color_filter="noskin" if no_skin else "none", trim_arms=tip_trim,
-                  arm_mode="tip", arm_tip_radius=tip_radius)
+    cfg = cfg.but(color_filter="noskin" if NO_SKIN else "none", trim_arms=TIP_TRIM,
+                  arm_mode="tip", arm_tip_radius=TIP_RADIUS)
 else:
     cfg = Config(**opts)
 if white_filter:
@@ -157,7 +155,7 @@ try:
         if not ok:
             break
         outputs = tracker.update(frame)                     # the whole pipeline
-        if main_only and len(outputs) > 1:                  # keep the object followed the longest
+        if MAIN_ONLY and len(outputs) > 1:                  # keep the object followed the longest
             age = {t.id: t.real_hits for t in tracker.tracks if t.confirmed}
             outputs = [max(outputs, key=lambda o: age.get(o["id"], 0))]
         if scorer is not None and n in gt:
