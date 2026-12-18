@@ -556,7 +556,13 @@ class Tracker:
                         or t.virtual_run >= self.cfg.merge_max_frames):
                     continue                  # only solid tracks, and not held forever
                 pc = t.predicted_centroid(self.cfg.use_prediction, self.cfg.pred_horizon)
-                if x <= pc[0] <= x + w and y <= pc[1] <= y + h:   # this track's expected spot is in the blob
+                in_blob = x <= pc[0] <= x + w and y <= pc[1] <= y + h
+                if self.cfg.merge_contained and not in_blob:     # big objects: the centre can fall just
+                    tx, ty, tw, th = t.bbox                      # outside; use "most of its box is inside"
+                    ox = max(0, min(tx + tw, x + w) - max(tx, x))
+                    oy = max(0, min(ty + th, y + h) - max(ty, y))
+                    in_blob = ox * oy >= 0.6 * tw * th
+                if in_blob:                                       # this track's expected spot is in the blob
                     if self.cfg.merge_contained:                 # ...but another blob is closer: it came out
                         dist = lambda e: np.hypot(*(pc - Track._center(e["bbox"])))
                         if min(dets, key=dist) is not d:
@@ -585,6 +591,9 @@ class Tracker:
                                     "merged": True})
                         continue
                     if self.cfg.merge_contained:          # the hidden one: keep its guess inside the blob
+                        t.vel *= 0.5                       # and slow it down: two objects that meet
+                                                           # usually stop or turn back, they rarely keep
+                                                           # going (that made the two cards swap IDs)
                         pc = np.array([min(max(pc[0], x + tw / 2), x + w - tw / 2),
                                        min(max(pc[1], y + th / 2), y + h - th / 2)])
                     out.append({"bbox": (int(pc[0] - tw / 2), int(pc[1] - th / 2), tw, th),
@@ -681,6 +690,45 @@ class Tracker:
                 left.append(j)
         return left
 
+    def enter_merge(self, dets, matches, un_t):
+        """ENTERING A MERGE (live webcam). When two objects start to overlap, the detector may see one
+        blob that does not even contain the second object's centre (part of it is hidden), so that
+        object's track simply gets no match and would die. If a solid track that was seen last frame
+        lost its blob, and its box overlaps a blob that another track took, it is hidden behind / in
+        front of that object: keep it alive as a 'virtual' box inside that blob."""
+        c = self.cfg
+        for i in list(un_t):
+            t = self.tracks[i]
+            if not t.confirmed or t.misses > 0 or t.real_hits < c.merge_min_hits:
+                continue
+            tx, ty, tw, th = t.bbox
+            best = None
+            for j, k, _ in matches:
+                o = self.tracks[j]
+                if (not o.confirmed or o.real_hits < c.merge_min_hits or dets[k].get("merged")
+                        or np.hypot(*(t.vel - o.vel)) < 1.0):
+                    continue           # only a solid object it was moving TOWARDS (a hand piece that
+                                       # moves together with the object it holds is not an overlap)
+                x, y, w, h = dets[k]["bbox"]
+                d = np.array([x + w / 2 - tx - tw / 2, y + h / 2 - ty - th / 2], dtype=float)
+                dn = np.hypot(*d)
+                if dn < 0.15 * max(tw, th) or float(d @ (t.vel - o.vel)) / dn < 0.5:
+                    continue           # the two must be closing in on each other, from separate places
+                ov = max(0, min(tx + tw, x + w) - max(tx, x)) * max(0, min(ty + th, y + h) - max(ty, y))
+                if ov >= 0.3 * tw * th and (best is None or ov > best[0]):
+                    best = (ov, k)
+            if best is None:
+                continue
+            x, y, w, h = dets[best[1]]["bbox"]
+            cx = min(max(tx + tw / 2, x), x + w)   # keep its centre inside the blob (moving the whole
+            cy = min(max(ty + th / 2, y), y + h)   # box inside can push it past the other object's centre)
+            t.vel *= 0.5
+            dets.append({"bbox": (int(cx - tw / 2), int(cy - th / 2), tw, th), "hist": t.hist.copy(),
+                         "cnt": dets[best[1]]["cnt"], "merged": True})
+            matches.append((i, len(dets) - 1, 0.0))
+            un_t.remove(i)
+        return matches, un_t
+
     def leave_merge(self, dets, matches, un_d, frame_w):
         """LEAVING A MERGE (live webcam). While two objects overlap, each keeps a 'virtual' box. When
         they move apart, the one that comes out shows up as a NEW blob, but its track may still be
@@ -700,7 +748,7 @@ class Tracker:
                     continue                           # only tracks that are virtual right now
                 h = hist_distance(t.hist, d["hist"], c.metric)
                 dist = np.linalg.norm(t.centroid - Track._center(d["bbox"]))
-                if h <= 0.4 and dist <= 2 * c.gate_frac * frame_w and (best is None or h < best[0]):
+                if h <= 0.5 and dist <= 2 * c.gate_frac * frame_w and (best is None or h < best[0]):
                     best = (h, n, i)
             if best is not None:
                 h, n, i = best
@@ -811,6 +859,7 @@ class Tracker:
             un_d = self.absorb_pieces(dets, matches, un_d, frame.shape[0] * frame.shape[1])
         if self.cfg.merge_contained:
             matches, un_d = self.leave_merge(dets, matches, un_d, frame.shape[1])
+            matches, un_t = self.enter_merge(dets, matches, un_t)
         self.manage(dets, matches, un_t, un_d)
         if dets:
             self.frames_with_detection += 1
