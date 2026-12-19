@@ -22,13 +22,10 @@ from tracker import SCENARIOS, Config, clip_paths, config_for, run_video
 
 OUT = Path("results")
 
-# --------------------------------------------------------------------------
-# The experiments. Format: (label, config overrides, scenarios it should hurt)
-# --------------------------------------------------------------------------
+# Experiments: (label, config overrides, scenarios it should hurt)
 LEAVE_ONE_OUT = [
     ("no background subtraction (frame-diff only)", {"bg_method": "framediff"}, [1, 3]),
-    # frame-to-frame change at 30 fps is only ~10-25 grey levels, below diff_thresh=25, so the plain
-    # frame-diff run sees nothing; this second row gives frame-diff a fair, lower threshold
+    # plain frame-diff sees almost nothing at diff_thresh=25; this row gives it a fair lower threshold
     ("frame-diff only, threshold lowered to 10", {"bg_method": "framediff", "diff_thresh": 10}, [1, 3]),
     ("no histogram matching (centroid only)", {"use_hist": False}, [2, 3]),
     ("no track retirement", {"use_retirement": False}, [3, 5]),
@@ -66,7 +63,7 @@ STEP_ORDER = [
 ]
 
 _cache = {}
-rows = []   # every result, for the CSV
+rows = []
 
 
 def score(scn, cfg, group, label, args):

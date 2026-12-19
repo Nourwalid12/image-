@@ -1,16 +1,10 @@
-"""
-run_reentry_test.py - BONUS (re-identification): does an object that LEAVES the picture and comes back
-get its OLD ID back, and does a NEW object still get a NEW ID?
+"""run_reentry_test.py - BONUS: does an object that leaves and comes back get its OLD ID,
+and does a NEW object still get a NEW ID?
 
-  python make_reentry_clips.py        (once: builds clips/reentry_*.mp4 + .gt.json)
-  python run_reentry_test.py          -> results/reentry_test.md + results/reentry_test.png
-                                         + results/reentry_scenarios.md (the 6 scored clips with re-ID on)
+  python make_reentry_clips.py   (once)
+  python run_reentry_test.py     -> results/reentry_test.md, reentry_test.png, reentry_scenarios.md
 
-For every clip and variant it reports the usual scores plus:
-  back with old ID : how many of the objects that come back get the SAME ID they had before they left
-  wrong old ID     : how many objects get an old ID that belonged to a DIFFERENT object (the dangerous
-                     error: a new object, or the other mug, takes someone else's identity)
-  unique IDs       : IDs handed out in the whole clip (ideal = number of different objects)
+Reports: back with old ID, wrong old ID (took another object's identity), unique IDs.
 """
 import json
 from collections import Counter
@@ -64,7 +58,7 @@ def reentry_check(pred, gt, phase2_start):
         p2 = Counter(pid for f, pid in s if f >= phase2_start and pid is not None)
         if not p2:
             continue
-        main2 = p2.most_common(1)[0][0]               # the ID it carries after coming (back) in
+        main2 = p2.most_common(1)[0][0]
         if p1:
             back += 1
             kept += main2 == p1.most_common(1)[0][0]

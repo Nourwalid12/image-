@@ -1,21 +1,9 @@
-"""
-dashboard_app.py - live Streamlit dashboard for the tracker.
+"""dashboard_app.py - live Streamlit dashboard for the tracker.
 
-Run it with:   streamlit run dashboard_app.py
-Shows the camera feed with boxes + IDs (one color per ID), the detector mask, and, every frame:
-  elapsed time / frame number, processing FPS, objects in view, unique objects seen,
-  frame coverage (%), ID switches (running), detections in this frame.
-Two sources:
-  * Webcam           -> live; ID switches = PROXY (a "new" ID appearing where an old one just died)
-  * Video file       -> replay; if a ground-truth file exists, ID switches are EXACT (scored vs GT)
-
-Settings live in a form: change them, then press "Apply / Start". Nothing restarts while you drag
-a slider, and the webcam is opened ONCE and reused (re-opening it on every rerun crashed the server).
-
-To CHECK detection quality with real numbers:
-  1. python record_clip.py --out clips/my_test.mp4 --seconds 20     (your own clip, 2 objects)
-  2. python annotate_gt.py --video clips/my_test.mp4                (draw the true boxes, every 10th frame)
-  3. here: "Video file (replay)", path clips/my_test.mp4 -> exact coverage / ID switches / score
+Run:  streamlit run dashboard_app.py
+Shows the feed with boxes + IDs, the detector mask and live stats (FPS, objects in view,
+unique IDs, coverage, ID switches). Webcam: ID switches are a proxy. Video file with a
+.gt.json: ID switches are exact.
 """
 import json
 import threading
@@ -35,13 +23,11 @@ st.title("Track Challenge: live multi-object tracker")
 
 @st.cache_resource
 def get_camera(index):
-    """Open the webcam once per index and keep it for the whole server life (plus a lock, so two
-    reruns never read from it at the same time)."""
+    """Open the webcam once per index and reuse it (with a lock so reruns never read it at the same time)."""
     return open_camera(index), threading.Lock()
 
 
-# Object-only settings, fixed (they used to be sidebar sliders; these are the same default values).
-# To get the sliders back: use dashboard_app_before_remove_object_section.py
+# Object-only settings (fixed; same as the old sidebar defaults).
 NO_SKIN = True        # remove hand / arm by skin color
 TIP_TRIM = False      # old arm trim (keep only the tip)
 TIP_RADIUS = 0.35     # old arm trim: size of the kept piece
@@ -49,9 +35,9 @@ MAIN_ONLY = False     # show only ONE object
 ABSORB = 20           # glue pieces closer than this (px) into one box
 WARMUP = 45           # warm-up frames (learn the wall, no IDs)
 CONFIRM = 6           # frames before a blob gets an ID
-MIN_AREA = 3000       # ignore blobs smaller than this (pixels)
+MIN_AREA = 3000
 
-# ------------------------------- sidebar --------------------------------
+# ---- sidebar ----
 with st.sidebar:
     with st.form("settings"):
         st.header("Source")
@@ -111,10 +97,10 @@ if not st.session_state.running:
     st.info("Pick a source in the sidebar and press **Apply / Start**.")
     st.stop()
 
-# ------------------------------ the live loop ------------------------------
+# ---- live loop ----
 opts = dict(color_space=color_space, metric=metric, assoc=assoc, use_prediction=predict,
             min_area=MIN_AREA, warmup_frames=WARMUP, confirm_hits=CONFIRM, absorb_gap=ABSORB)
-if NO_SKIN or TIP_TRIM:        # object-only mode (live webcam preset)
+if NO_SKIN or TIP_TRIM:
     cfg = webcam_config(**opts)
     cfg = cfg.but(color_filter="noskin" if NO_SKIN else "none", trim_arms=TIP_TRIM,
                   arm_mode="tip", arm_tip_radius=TIP_RADIUS)
@@ -162,7 +148,7 @@ try:
             ok, frame = cap.read()
         if not ok:
             break
-        outputs = tracker.update(frame)                     # the whole pipeline
+        outputs = tracker.update(frame)
         if MAIN_ONLY and len(outputs) > 1:                  # keep the object followed the longest
             age = {t.id: t.real_hits for t in tracker.tracks if t.confirmed}
             outputs = [max(outputs, key=lambda o: age.get(o["id"], 0))]
@@ -180,7 +166,7 @@ try:
                    caption="tracked" if mask_view else None)
         if mask_view is not None and tracker.last_mask is not None:
             m = cv2.cvtColor(tracker.last_mask, cv2.COLOR_GRAY2BGR)
-            for d in tracker.last_detections:               # yellow = each blob the detector found
+            for d in tracker.last_detections:               # yellow = raw detector blobs
                 x, y, w, h = d["bbox"]
                 cv2.rectangle(m, (x, y), (x + w, y + h), (0, 255, 255), 2)
             mask_view.image(m, channels="BGR", caption="detector mask (white = moving, hand removed)")

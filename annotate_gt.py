@@ -111,7 +111,7 @@ def main():
         elif k == ord("c") and pos > 0 and keys[pos - 1] in labels:
             state["boxes"] = [dict(b) for b in labels[keys[pos - 1]]]
         elif k in (32, ord("d"), ord("a")):
-            labels[keys[pos]] = [dict(b) for b in state["boxes"]]   # save this frame
+            labels[keys[pos]] = [dict(b) for b in state["boxes"]]
             pos = min(pos + 1, len(keys) - 1) if k != ord("a") else max(pos - 1, 0)
             state["boxes"] = [dict(b) for b in labels.get(keys[pos], [])]
             save()

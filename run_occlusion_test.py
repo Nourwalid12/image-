@@ -1,13 +1,9 @@
-"""
-run_occlusion_test.py - BONUS (motion prediction): does the tracker keep each object's ID through
-occlusions LONGER than scenario 03's?
+"""run_occlusion_test.py - BONUS: does each object keep its ID through long occlusions?
 
-  python make_occlusion_clips.py        (once: builds clips/occlusion_XXXf.mp4 + .gt.json)
-  python run_occlusion_test.py          -> results/occlusion_test.md + results/occlusion_test.png
+  python make_occlusion_clips.py   (once)
+  python run_occlusion_test.py     -> results/occlusion_test.md + .png
 
-For every clip (hidden for 10 / 30 / 60 / 90 / 120 frames = 0.3 .. 4 s) and every variant below it
-reports the usual scores plus "kept": how many of the 2 mugs come out from behind the pillar with
-the SAME ID they went in with.
+"kept" = how many of the 2 mugs come out from behind the pillar with the ID they went in with.
 """
 import json
 from pathlib import Path
@@ -51,7 +47,7 @@ def kept_through(pred, gt):
         gaps = [(frames[k + 1] - frames[k], k) for k in range(len(frames) - 1)]
         if not gaps:
             continue
-        _, k = max(gaps)                                  # the hidden stretch = the longest gap
+        _, k = max(gaps)
         before = next((p for _, p in reversed(s[:k + 1]) if p is not None), None)
         after = next((p for _, p in s[k + 1:] if p is not None), None)
         total += 1

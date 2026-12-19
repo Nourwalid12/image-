@@ -1,22 +1,11 @@
-"""
-make_occlusion_clips.py - BONUS (motion prediction): build LONG-OCCLUSION test clips with exact
-ground truth.
+"""make_occlusion_clips.py - BONUS: build long-occlusion test clips with exact ground truth.
 
-Scenario 03 only has short overlaps (the two objects cover each other for a few frames). To test
-occlusions of 1-4 SECONDS in a controlled way, this script composes clips from real footage:
-  * background  = an empty frame of the wall (scenario 05, first frame)
-  * occluder    = the wooden picture frame from scenario 04, stretched into a tall "pillar" that
-                  stands in the middle of the picture from the first frame on (so it is background)
-  * objects     = the pink and the purple mug cut out of scenario 03
-Two mugs cross the picture in opposite directions at a steady speed and BOTH pass behind the
-pillar at the same time (so they also cross each other while hidden). Only the pillar width changes
-between clips, so the hidden time is the only thing that changes:
+Two real mugs (cut from scenario 03) cross in opposite directions behind a wide "pillar"
+(scenario 04's picture frame) on an empty wall (scenario 05). Only the pillar width changes:
     hidden frames = (pillar width - mug width) / speed
-Ground truth is exact (we know where we put each mug): the visible part of each mug, every 5th
-frame; a mug that is fully (or mostly, < 40 % visible) hidden is not labelled.
+GT = visible part of each mug every 5th frame (< 40 % visible: not labelled).
 
-  python make_occlusion_clips.py            -> clips/occlusion_XXf.mp4 + .gt.json for 10..120 frames
-Needs: clips/scenario_03_crossing.mp4, clips/scenario_04_lighting.mp4, clips/scenario_05_revolving.mp4
+  python make_occlusion_clips.py   -> clips/occlusion_XXf.mp4 + .gt.json
 """
 import argparse
 import json
@@ -47,7 +36,7 @@ def cut_sprite(img, rect, drop_skin):
     bg, fg = np.zeros((1, 65)), np.zeros((1, 65))
     cv2.grabCut(img, m, rect, bg, fg, 8, cv2.GC_INIT_WITH_RECT)
     a = np.where((m == 1) | (m == 3), 255, 0).astype(np.uint8)
-    if drop_skin:                                    # remove the hand holding it
+    if drop_skin:
         ycc = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
         a[cv2.inRange(ycc, (0, 135, 80), (255, 175, 127)) > 0] = 0
     a = cv2.morphologyEx(a, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
@@ -81,8 +70,7 @@ def make_clip(hidden, clip_dir, bg, pillar_src, mugs, seed=0):
     pillar = cv2.resize(pillar_src, (pw, 330))
     pillar_mask = np.zeros((H, W), bool)
     pillar_mask[20:350, px0:px0 + pw] = True
-    # mug A: left -> right at y=60, mug B: right -> left at y=200; both reach the middle together
-    travel = W / 2 + mug_w                           # from just outside the edge to the centre
+    travel = W / 2 + mug_w
     n_frames = int(30 + 2 * travel / SPEED) + 30     # 1 s of empty wall first (background learning)
     out = clip_dir / f"occlusion_{hidden:03d}f.mp4"
     vw = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
@@ -94,16 +82,16 @@ def make_clip(hidden, clip_dir, bg, pillar_src, mugs, seed=0):
         for gid, (spr, y0, sign) in enumerate([(mugs[0], 60, +1), (mugs[1], 200, -1)], start=1):
             h, w = spr.shape[:2]
             cx = (-w / 2 + SPEED * t) if sign > 0 else (W + w / 2 - SPEED * t)
-            cy = y0 + 4 * np.sin(f / 9.0 + gid)      # a little hand wobble
+            cy = y0 + 4 * np.sin(f / 9.0 + gid)
             m = paste(frame, spr, int(cx - w / 2), int(cy))
             full = np.count_nonzero(m)
-            m[pillar_mask] = 0                       # the part behind the pillar is hidden
+            m[pillar_mask] = 0                       # part behind the pillar is hidden
             vis = np.count_nonzero(m)
             if full and vis >= 0.4 * spr[..., 3].astype(bool).sum() and t >= 0:
                 x, y, bw, bh = cv2.boundingRect(m)
                 boxes.append({"gt_id": gid, "bbox": [int(x), int(y), int(bw), int(bh)]})
-        frame[20:350, px0:px0 + pw] = pillar            # pillar drawn in front of the mugs
-        noise = rng.normal(0, 2.5, frame.shape)           # webcam sensor noise
+        frame[20:350, px0:px0 + pw] = pillar
+        noise = rng.normal(0, 2.5, frame.shape)
         frame = np.clip(frame.astype(np.float32) + noise, 0, 255).astype(np.uint8)
         vw.write(frame)
         if f % GT_STEP == 0:
@@ -121,10 +109,10 @@ def main():
     a = ap.parse_args()
     cd = Path(a.clips)
     bg = grab(cd / "scenario_05_revolving.mp4", 0.5)
-    pillar_src = grab(cd / "scenario_04_lighting.mp4", 0.5)[112:345, 375:570]   # wooden picture frame
+    pillar_src = grab(cd / "scenario_04_lighting.mp4", 0.5)[112:345, 375:570]
     s3 = grab(cd / "scenario_03_crossing.mp4", 2.0)
-    mugs = [cut_sprite(s3, (262, 236, 112, 128), False),     # pink mug
-            cut_sprite(s3, (445, 185, 95, 115), True)]       # purple mug
+    mugs = [cut_sprite(s3, (262, 236, 112, 128), False),
+            cut_sprite(s3, (445, 185, 95, 115), True)]
     for hidden in HIDDEN:
         v, g = make_clip(hidden, cd, bg, pillar_src, mugs)
         print(f"{v}  ({hidden} frames = {hidden / FPS:.1f} s hidden)")

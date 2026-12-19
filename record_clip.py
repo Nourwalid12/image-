@@ -1,12 +1,10 @@
-"""
-record_clip.py - record one of the 6 scenario clips from your webcam.
+"""record_clip.py - record a scenario clip from the webcam.
 
-  python record_clip.py --scenario 1            (records ~25 s into clips/scenario_01_warmup.mp4)
+  python record_clip.py --scenario 1
   python record_clip.py --scenario 3 --seconds 30 --cam 1
-  python record_clip.py --out clips/my_test.mp4 --seconds 20   (your own test clip, does NOT touch
-                                                               the 6 scored clips)
+  python record_clip.py --out clips/my_test.mp4 --seconds 20   (does not touch the scored clips)
 
-Press SPACE to start the 3-second countdown, 'q' to stop early / quit.
+SPACE starts a 3-second countdown, 'q' stops / quits.
 """
 import argparse
 import time
@@ -46,7 +44,7 @@ def main():
     hint = HINTS[a.scenario] if a.scenario else "your own test: objects you want to check"
     print(title, "-", hint, "\nPress SPACE in the preview window to begin.")
 
-    # --- preview until SPACE; also measure the real camera frame rate ---
+    # --- preview until SPACE; also measure the real camera FPS ---
     count, t0, fps = 0, time.time(), 30.0
     while True:
         ok, frame = cap.read()
@@ -84,7 +82,7 @@ def main():
         ok, frame = cap.read()
         if not ok:
             break
-        writer.write(frame)                         # save the clean frame
+        writer.write(frame)
         view = frame.copy()
         cv2.circle(view, (20, 20), 8, (0, 0, 255), -1)
         cv2.putText(view, f"REC {time.time() - t_start:4.1f}s", (35, 27),

@@ -1,14 +1,12 @@
-"""
-evaluate_tracking.py - score a tracker run against your hand-labelled ground truth.
+"""evaluate_tracking.py - score a tracker run against hand-labelled ground truth.
 
-Metrics (all between 0 and 1, higher is better):
-  detection coverage : share of ground-truth boxes that have a predicted box with IoU >= 0.3
-  ID consistency     : 1 - (ID switches / GT track transitions)
-  track completeness : for each object, share of its lifetime held by ONE consistent ID (averaged)
-  tracking score     : weighted average of the three (default: simple average)
+Metrics (0..1, higher is better):
+  detection coverage : share of GT boxes with a predicted box at IoU >= 0.3
+  ID consistency     : 1 - ID switches / GT track transitions
+  track completeness : share of each object's lifetime held by ONE ID (averaged)
+  tracking score     : weighted average of the three
 
-Usage:
-  python evaluate_tracking.py --pred runs/scenario_01.tracks.json --gt clips/scenario_01_warmup.gt.json
+Usage: python evaluate_tracking.py --pred runs/scenario_01.tracks.json --gt clips/scenario_01_warmup.gt.json
 """
 import argparse
 import json
@@ -39,20 +37,20 @@ class OnlineScorer:
         self.id_switches = 0
         self.n_gt = self.n_hit = 0
         self.transitions = 0                   # chances for a switch to happen
-        self.appearances = Counter()           # gt_id -> number of GT frames it appears in
-        self.pred_counts = defaultdict(Counter)  # gt_id -> Counter(predicted ID)
+        self.appearances = Counter()
+        self.pred_counts = defaultdict(Counter)
 
     def update(self, gt_objs, preds):
         """gt_objs: [{'gt_id','bbox'}], preds: [{'id','bbox'}] for ONE annotated frame."""
         matches, used_p = {}, set()
-        # step 1: keep last frame's pairing if it is still a good overlap
+        # step 1: keep last frame's pairing if it still overlaps well
         for gi, g in enumerate(gt_objs):
             pid = self.last_pred.get(g["gt_id"])
             for pi, p in enumerate(preds):
                 if p["id"] == pid and pi not in used_p and iou(g["bbox"], p["bbox"]) >= self.thr:
                     matches[gi] = pi
                     used_p.add(pi)
-        # step 2: optimal assignment for everything still unmatched
+        # step 2: optimal assignment for the rest
         free_g = [gi for gi in range(len(gt_objs)) if gi not in matches]
         free_p = [pi for pi in range(len(preds)) if pi not in used_p]
         if free_g and free_p:
@@ -60,7 +58,6 @@ class OnlineScorer:
             for r, c in zip(*linear_sum_assignment(-m)):
                 if m[r, c] >= self.thr:
                     matches[free_g[r]] = free_p[c]
-        # bookkeeping
         for gi, g in enumerate(gt_objs):
             gid = g["gt_id"]
             if self.appearances[gid] > 0:
