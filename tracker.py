@@ -274,7 +274,6 @@ class Tracker:
         self.light_event_left = 0
         self.gone = []            # fingerprints of objects that left the picture
         self.reentry_reids = 0
-        self.reid_note = ""       # why the last re-entry gave / refused an old ID (dashboard readout)
 
     # 1. DETECT
     def detect(self, frame):
@@ -828,29 +827,19 @@ class Tracker:
         in_use = {x.id for x in self.tracks if x.confirmed and x is not t and x.matched_now}
         cands = [g for g in cands if g["id"] not in in_use]
         if not cands:
-            self.reid_note = ("NEW ID: no remembered object (it must leave through the picture EDGE "
-                              f"after being followed {c.reid_exit_min_hits}+ frames)")
             return None
         if c.reid_exit_cue == "position":              # naive baseline: nearest exit point
             best = min(cands, key=lambda g: np.linalg.norm(g["where"] - t.start_centroid))
         else:
             scored = sorted((hist_distance(t.hist, g["hist"], c.metric), k) for k, g in enumerate(cands))
             d0, k0 = scored[0]
-            gid = cands[k0]["id"]
             if d0 > c.reid_exit_max_dist:
-                self.reid_note = (f"NEW ID: colors too different from old ID {gid} "
-                                  f"(distance {d0:.2f} > {c.reid_exit_max_dist})")
                 return None
             if len(scored) > 1 and scored[1][0] - d0 < c.reid_exit_margin:
-                self.reid_note = f"NEW ID: two old objects fit equally well ({d0:.2f} vs {scored[1][0]:.2f})"
                 return None                            # ambiguous: don't guess
             best = cands[k0]
             if not self._size_ok(t, best["wh"]):
-                self.reid_note = (f"NEW ID: colors match old ID {gid} ({d0:.2f}) but the size does not "
-                                  f"(now {int(t.bbox[2])}x{int(t.bbox[3])}, before "
-                                  f"{int(best['wh'][0])}x{int(best['wh'][1])})")
                 return None                            # same colours, wrong size
-            self.reid_note = f"OLD ID {gid} given back (color distance {d0:.2f})"
         old_id = best["id"]
         self.gone = [g for g in self.gone if g["id"] != old_id]
         self.tracks = [x for x in self.tracks if x.id != old_id]
