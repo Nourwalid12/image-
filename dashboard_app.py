@@ -26,8 +26,8 @@ import cv2
 import streamlit as st
 
 from evaluate_tracking import OnlineScorer
-from tracker import (LONG_OCCLUSION, Config, Tracker, config_for, draw_tracks, open_camera,
-                     webcam_config)
+from tracker import (LONG_OCCLUSION, REENTRY_REID, Config, Tracker, config_for, draw_tracks,
+                     open_camera, webcam_config)
 
 st.set_page_config(page_title="Track Challenge", layout="wide")
 st.title("Track Challenge: live multi-object tracker")
@@ -67,6 +67,9 @@ with st.sidebar:
         predict = st.checkbox("Constant-velocity prediction", True)
         long_occ = st.checkbox("Long occlusions (keep IDs while hidden up to ~6 s)", False,
                                help="Bonus: prediction runs for the whole gap, edge velocity, growing gate.")
+        reid = st.checkbox("Re-identification (old ID back when an object re-enters the picture)", False,
+                           help="Bonus: an object that walked out of the picture and comes back gets its old "
+                                "ID (color + size fingerprint). A new object still gets a new ID.")
         white_filter = st.checkbox("White-object filter (white mug only)", False,
                                    help="A dark or colored object disappears with this on.")
         show_mask = st.checkbox("Show detector mask (black/white)", True)
@@ -82,8 +85,9 @@ else:
 readout = info_col.empty()
 
 
-def show_readout(t, frame_no, fps, in_view, unique, coverage, switches, exact, n_det=0):
+def show_readout(t, frame_no, fps, in_view, unique, coverage, switches, exact, n_det=0, reids=None):
     label = "ID switches (exact, vs ground truth)" if exact else "ID switches (live proxy)"
+    extra = f"\n- **Old IDs given back (re-entry):** {reids}" if reids is not None else ""
     readout.markdown(
         f"#### Live readout\n"
         f"- **Frame** {frame_no:05d} · **t** = {t:.1f} s\n"
@@ -92,7 +96,7 @@ def show_readout(t, frame_no, fps, in_view, unique, coverage, switches, exact, n
         f"- **Blobs found this frame:** {n_det}\n"
         f"- **Unique seen:** {unique}\n"
         f"- **Frame coverage:** {coverage:.0f}%\n"
-        f"- **{label}:** {switches}")
+        f"- **{label}:** {switches}" + extra)
 
 
 if "running" not in st.session_state:
@@ -122,8 +126,12 @@ is_cam = source == "Webcam"
 stem = Path(video_path).name
 if not is_cam and scored_cfg and stem.startswith("scenario_0") and stem[10:11].isdigit():
     cfg = config_for(int(stem[10]))      # exactly what the 6-scenario evaluation uses
+elif not is_cam and scored_cfg and stem.startswith("reentry_"):
+    cfg = Config()                       # re-ID bonus clips: the same settings as run_reentry_test.py
 if long_occ:
     cfg = cfg.but(**LONG_OCCLUSION)
+if reid:
+    cfg = cfg.but(**REENTRY_REID)
 tracker = Tracker(cfg)
 
 is_cam = source == "Webcam"
@@ -178,7 +186,7 @@ try:
             mask_view.image(m, channels="BGR", caption="detector mask (white = moving, hand removed)")
         show_readout(t, n, fps, len(outputs), tracker.unique_seen,
                      100.0 * tracker.frames_with_detection / n, switches, scorer is not None,
-                     len(tracker.last_detections))
+                     len(tracker.last_detections), tracker.reentry_reids if reid else None)
 finally:
     if not is_cam:
         cap.release()                    # the webcam stays open (cached) for the next run

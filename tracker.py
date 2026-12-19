@@ -144,6 +144,24 @@ class Config:
                                       # frame, give the real blob to the big object, and keep the hidden one's
                                       # guess inside the blob (no drifting away); it leaves the merge as soon as
                                       # another blob is closer to its guess (it came out from behind).
+    # ---- re-identification after leaving the picture (BONUS, all OFF by default) ----
+    reid_exit: bool = False           # RE-ENTRY RE-ID: an object that LEFT THE PICTURE and comes back later
+                                      # gets its OLD ID back instead of a new one
+    reid_exit_cue: str = "appearance" # "appearance" = color histogram (+ size) decides which old ID;
+                                      # "position" = the old ID that left closest to where the new one
+                                      #              enters (naive baseline, for the ablation only)
+    reid_exit_memory: int = 900       # ...remember a gone object for this many frames (30 s)
+    reid_exit_min_hits: int = 20      # ...only objects that were followed for real this many frames
+    reid_exit_border: float = 0.05    # ..."left the picture" = its last box was this close to the edge
+                                      #    (share of the frame size); 0 = any lost track counts
+    reid_exit_max_dist: float = 0.5   # ...the color histograms must be at least this similar (0..1; the
+                                      #    same "trustworthy match" line as the histogram update). An object
+                                      #    that is only half in the picture yet scores about 0.37 against
+                                      #    itself, other objects 0.9 and more (results/reentry_test.md)
+    reid_exit_margin: float = 0.05    # ...and the best old ID must beat the 2nd best by this much
+                                      #    (two gone objects that look alike: do not guess)
+    reid_exit_size: float = 1.5       # ...and the size may differ at most by this factor (0 = no check);
+                                      #    only the side that is not cut by the picture edge is compared
 
     def but(self, **kw):
         """Copy of this config with some fields changed."""
@@ -180,6 +198,11 @@ WEBCAM_OVERRIDES = {"color_filter": "noskin", "fill_holes": True, "trim_arms": F
 # (see run_occlusion_test.py / results/occlusion_test.md). Not used by the 6 scored scenarios.
 LONG_OCCLUSION = {"max_missed": 200, "pred_horizon": 1000, "gate_grow": 0.004,
                   "vel_guard": True, "exit_kill": True}
+
+# BONUS (re-identification): an object that leaves the picture and comes back keeps its old ID
+# (see make_reentry_clips.py / run_reentry_test.py / results/bonus_reidentification.md).
+# Not used by the 6 scored scenarios.
+REENTRY_REID = {"reid_exit": True}
 
 
 def webcam_config(**kw):
@@ -255,6 +278,8 @@ class Track:
         self.misses = 0                # consecutive misses
         self.confirmed = False
         self.matched_now = True
+        self.core_hist = None          # RE-ENTRY RE-ID: color + size while FULLY inside the picture
+        self.core_wh = None            # (not cut by the edge), the fingerprint kept when it leaves
 
     @staticmethod
     def _center(b):
@@ -319,6 +344,9 @@ class Tracker:
         self.reid_until = -1      # frame index until which the pool may be used
         self.prev_bright = None   # mean brightness of the previous frame (to spot a lamp switch)
         self.light_event_left = 0 # frames left of fast background re-learning after a lamp switch
+        self.gone = []            # RE-ENTRY RE-ID: objects that left the picture
+                                  # {"id", "hist", "wh", "where", "frame"}
+        self.reentry_reids = 0    # how many times an old ID was given back on re-entry
 
     # ---------------------------- 1. DETECT ----------------------------
     def detect(self, frame):
@@ -767,6 +795,8 @@ class Tracker:
         for i, j, dh in matches:
             t = tracks[i]
             t.update(dets[j], dh, c)
+            if c.reid_exit and not dets[j].get("merged") and not self._edge_sides(t.bbox):
+                t.core_hist, t.core_wh = t.hist.copy(), t.bbox[2:4]
             settling = c.light_settle > 0 and self.frame_idx < self.light_quiet_from
             if not t.confirmed and t.hits >= c.confirm_hits and not settling \
                     and not (c.merge_contained and self._covers_two(t)):
@@ -786,9 +816,11 @@ class Tracker:
                 fh, fw = self.frame_shape
                 if not (0 <= px < fw and 0 <= py < fh):
                     self.recent_lost.append((self.frame_idx, t.centroid.copy()))
+                    self._remember_gone(t)
                     continue                          # predicted out of the picture: it left
             if c.use_retirement and t.misses > c.max_missed:
                 self.recent_lost.append((self.frame_idx, t.centroid.copy()))
+                self._remember_gone(t)
                 continue                              # retired
             survivors.append(t)
         keep = {i for i, _, _ in matches}
@@ -798,6 +830,8 @@ class Tracker:
                 continue
             self.tracks.append(Track(dets[j]["bbox"], dets[j]["hist"]))
         self.recent_lost = [r for r in self.recent_lost if self.frame_idx - r[0] <= 45]
+        if self.gone:
+            self.gone = [g for g in self.gone if self.frame_idx - g["frame"] <= c.reid_exit_memory]
 
     def _covers_two(self, t):
         """True if a NEW track's box holds 2+ known objects: it is the blob of an overlap, not a new
@@ -814,8 +848,10 @@ class Tracker:
     def _confirm(self, t):
         t.confirmed = True
         old = self._reidentify(t)
+        if old is None and self.cfg.reid_exit:
+            old = self._reidentify_reentry(t)         # same object as one that left the picture
         if old is not None:                           # same book as before the lamp switch
-            t.id = old
+            t.id = old                                # (or that walked out and came back)
             return
         t.id = self.next_id
         self.next_id += 1
@@ -846,6 +882,81 @@ class Tracker:
             return None
         self.reid_pool = [(i, h) for i, h in self.reid_pool if i != old_id]
         self.tracks = [x for x in self.tracks if x.id != old_id]   # drop the lost old copy
+        return old_id
+
+    # ------------------- RE-ENTRY RE-ID (bonus, off by default) -------------------
+    def _edge_sides(self, bbox):
+        """Which picture edges ('l', 'r', 't', 'b') this box touches (within reid_exit_border)."""
+        if self.frame_shape is None:
+            return set()
+        fh, fw = self.frame_shape
+        x, y, w, h = bbox
+        mx, my = self.cfg.reid_exit_border * fw, self.cfg.reid_exit_border * fh
+        return {s for s, hit in (("l", x <= mx), ("r", x + w >= fw - mx),
+                                 ("t", y <= my), ("b", y + h >= fh - my)) if hit}
+
+    def _fingerprint(self, t):
+        """What we remember of a track that left: its color and size while it was fully in view."""
+        hist = t.core_hist if t.core_hist is not None else t.hist
+        wh = t.core_wh if t.core_wh is not None else t.bbox[2:4]
+        return {"id": t.id, "hist": hist.copy(), "wh": tuple(wh), "where": t.centroid.copy(),
+                "frame": self.frame_idx}
+
+    def _left_picture(self, t):
+        """A solid track whose last real box touched the edge of the picture: it walked out."""
+        c = self.cfg
+        return (t.confirmed and t.real_hits >= c.reid_exit_min_hits
+                and (c.reid_exit_border <= 0 or bool(self._edge_sides(t.bbox))))
+
+    def _remember_gone(self, t):
+        if self.cfg.reid_exit and self._left_picture(t):
+            self.gone.append(self._fingerprint(t))
+
+    def _size_ok(self, t, wh):
+        """Compare sizes, but only the side the picture edge does not cut: an object that is still
+        coming in from the left shows its full HEIGHT but not yet its full width."""
+        k = self.cfg.reid_exit_size
+        if k <= 0:
+            return True
+        sides = self._edge_sides(t.bbox)
+        w, h = t.bbox[2], t.bbox[3]
+        ratios = []
+        if not sides & {"t", "b"}:
+            ratios.append(max(h, 1) / max(wh[1], 1))
+        if not sides & {"l", "r"}:
+            ratios.append(max(w, 1) / max(wh[0], 1))
+        return all(1 / k <= r <= k for r in ratios)
+
+    def _reidentify_reentry(self, t):
+        """RE-IDENTIFY an object that left the picture and came back. Candidates are the objects that
+        walked out of the picture (retired, or lost a moment ago and not yet retired). The new track
+        gets the old ID whose color histogram is closest, if it is close enough, clearly better than
+        the 2nd best, and the size fits. Otherwise it is a NEW object and gets a new ID."""
+        c = self.cfg
+        cands = list(self.gone)
+        for o in self.tracks:                          # lost a moment ago, not yet retired
+            if o is not t and o.misses > 0 and not o.matched_now and self._left_picture(o):
+                cands.append(self._fingerprint(o))
+        in_use = {x.id for x in self.tracks if x.confirmed and x is not t and x.matched_now}
+        cands = [g for g in cands if g["id"] not in in_use]
+        if not cands:
+            return None
+        if c.reid_exit_cue == "position":              # naive baseline: nearest exit point
+            best = min(cands, key=lambda g: np.linalg.norm(g["where"] - t.start_centroid))
+        else:
+            scored = sorted((hist_distance(t.hist, g["hist"], c.metric), k) for k, g in enumerate(cands))
+            d0, k0 = scored[0]
+            if d0 > c.reid_exit_max_dist:
+                return None                            # looks like nothing we have seen: new object
+            if len(scored) > 1 and scored[1][0] - d0 < c.reid_exit_margin:
+                return None                            # two gone objects fit equally well: don't guess
+            best = cands[k0]
+            if not self._size_ok(t, best["wh"]):
+                return None                            # same colors, wrong size: a different object
+        old_id = best["id"]
+        self.gone = [g for g in self.gone if g["id"] != old_id]
+        self.tracks = [x for x in self.tracks if x.id != old_id]   # drop a lost old copy
+        self.reentry_reids += 1
         return old_id
 
     # ------------------------------ one frame ----------------------------
@@ -893,7 +1004,8 @@ def run_video(video_path, cfg=None, out_json=None, max_frames=None):
               "stats": {"n_frames": n, "seconds": secs, "fps": n / max(secs, 1e-9),
                         "unique_seen": tr.unique_seen,
                         "frame_coverage": tr.frames_with_detection / max(n, 1),
-                        "suspected_switches": tr.suspected_switches},
+                        "suspected_switches": tr.suspected_switches,
+                        "reentry_reids": tr.reentry_reids},
               "config": asdict(tr.cfg)}
     if out_json:
         Path(out_json).parent.mkdir(parents=True, exist_ok=True)

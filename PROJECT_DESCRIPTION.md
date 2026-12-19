@@ -6,8 +6,10 @@ replays and scores recorded clips against hand-labelled ground truth, and ships 
 that shows which design choice fixes which scenario.
 
 **Headline numbers:** all 6 scenarios are scored, with a **mean Tracking Score of 0.902**. Four of the six
-scenarios score 0.916 or higher, and the weakest one (03 crossing) scores 0.796. Two bonuses are done:
-a Streamlit web dashboard, and motion prediction that keeps IDs through occlusions of up to 4 s.
+scenarios score 0.916 or higher, and the weakest one (03 crossing) scores 0.796. Three bonuses are
+implemented: a Streamlit web dashboard, motion prediction that keeps IDs through occlusions of up to 4 s,
+and re-identification that gives an object its old ID when it leaves the picture and comes back. The
+task allows at most two bonuses to be claimed, so we claim two of these three (see section 6b).
 
 ---
 
@@ -212,7 +214,8 @@ on an older version of the tracker) chose `merge_min_hits = 15, merge_max_frames
 - **Settings in a form:** nothing restarts while you move a slider, only when you press *Apply / Start*.
   The webcam is opened once and reused, because re-opening it on every rerun crashed the server on Windows.
 - All pipeline options can be switched from the sidebar: color space, histogram metric, Hungarian or
-  greedy assignment, prediction, white-object filter, long-occlusion mode, and the object-only settings.
+  greedy assignment, prediction, white-object filter, long-occlusion mode, re-identification, and the
+  object-only settings.
 
 ### Webcam "object-only" mode (held objects)
 The scored clips are recorded in a fixed way. A live webcam with a hand holding an object close to the
@@ -280,14 +283,62 @@ The Tracking Score goes from about **0.81** (A–D) to **0.98** (F, G) on every 
 
 ---
 
+## 6b. Bonus 3: re-identification after leaving the picture
+
+In the scored config an object that walks out of the picture is retired after 30 frames and comes back
+with a **new** ID. `make_reentry_clips.py` builds 7 clips with exact ground truth from our own footage
+(wall of scenario 05, the two mugs of scenario 03): both mugs walk out, the picture stays empty for
+**1 / 3 / 6 / 10 s**, and they come back **from the opposite side and on the other lane**, 10 % bigger and
+8 % darker. So each mug re-enters where the *other* one left. Three more clips bring back only the pink mug
+plus a **new** object that must get a **new** ID: the red notebook (scenario 04), the lilac bottle
+(scenario 05), and a look-alike "vase" (the purple mug stretched to twice its height: same colors).
+
+**New options** (all off by default; `tracker.REENTRY_REID` turns them on, the dashboard has a
+"Re-identification" check box and shows how many old IDs were given back):
+- `reid_exit`: a track whose last box touched the **picture edge** (`reid_exit_border = 0.05`) and that was
+  followed for 20+ frames is kept in a "gone" list for 30 s: ID, color histogram and size, both saved only
+  while the object was **fully** inside the picture.
+- When a new track is confirmed, it gets the gone ID with the closest histogram, if the distance is
+  ≤ 0.5, the best beats the 2nd best by 0.05 (`reid_exit_margin`), and the size is within 1.5x
+  (`reid_exit_size`, only the side the picture edge does not cut is compared). Otherwise it is new.
+
+**Returning objects that get their old ID / objects that get another object's ID**
+(`run_reentry_test.py`, `results/reentry_test.md`, `results/bonus_reidentification.md`):
+
+| Variant | 1 s | 3 s | 6 s | 10 s | new notebook | new bottle | look-alike vase |
+|---|---|---|---|---|---|---|---|
+| A. scored config | 0/2 | 0/2 | 0/2 | 0/2 | 0/1 | 0/1 | 0/1 |
+| B. by position (nearest exit) | 0/2, 2 wrong | 0/2, 2 wrong | 0/2, 2 wrong | 0/2, 2 wrong | 2 wrong | 2 wrong | 2 wrong |
+| C. by color only | 2/2 | 2/2 | 2/2 | 2/2 | 1/1 | 1/1 | 1/1, **1 wrong** |
+| **D. full (color + margin + size)** | **2/2** | **2/2** | **2/2** | **2/2** | **1/1** | **1/1** | **1/1, 0 wrong** |
+
+The Tracking Score goes from **0.828 to 0.996** on the gap clips (4 IDs → 2, 2 switches → 0) and from
+**0.938 to 0.996** on the new-object clips (4 IDs → 3).
+- Position is the wrong cue: each mug comes back where the other left, so the IDs swap every time.
+- Color separates the objects clearly: a returning mug, only partly in view and darker, scores 0.36-0.37
+  against its own fingerprint, every other object 0.91 or more. The gap length does not matter.
+- Color alone gives the look-alike vase the purple mug's ID (the Tracking Score cannot see this, because
+  the vase was never labelled before, so we count "wrong old IDs" separately). The size check stops it.
+- It works with the motion-prediction bonus on as well, and that bonus's results are unchanged.
+- **On the 6 scored scenarios** with re-ID on: 5 are identical, 05 (a *different* object enters) still gets
+  a new ID, and 03 gives 2 old IDs back (0.796 → 0.809). Mean 0.902 → 0.904. It stays **off** for the
+  scored runs, so the official numbers above do not change.
+
+**Which two bonuses to claim.** The task allows at most two. All three are implemented and kept behind
+options, so the choice does not change any code: pick two of dashboard, motion prediction and
+re-identification, and describe the third as extra work (or leave it out of the report).
+
+---
+
 ## 7. Known limitations
 
 - **Motion-based detection:** an object that stops moving for long is slowly learned into the background
   (except in webcam mode, where the background is frozen inside tracked boxes).
 - **Crossing (03)** is still the weakest scenario: while two objects form one blob, their boxes are
   estimated, not measured.
-- **Re-identification is limited to lamp switches.** An object that leaves the picture and comes back gets
-  a new ID.
+- **Re-identification is off in the scored runs.** With the bonus option off (the default), an object that
+  leaves the picture and comes back gets a new ID. With it on, the fingerprint is color + size only, so a
+  new look-alike of the same size can take a gone object's ID (section 6b).
 - **Skin-color hand removal** depends on the lighting and skin tone, and a skin-colored object (a
   pink or beige case) would be partly removed. Parts of the hand in shadow can still be boxed as small
   extra objects.
@@ -322,6 +373,10 @@ python annotate_gt.py --video clips/my_test.mp4
 # bonus: long-occlusion test
 python make_occlusion_clips.py
 python run_occlusion_test.py
+
+# bonus: re-identification test (objects leave the picture and come back)
+python make_reentry_clips.py
+python run_reentry_test.py
 ```
 
 ## 9. Files
@@ -335,5 +390,6 @@ python run_occlusion_test.py
 | `diagnose.py`, `tune_merge.py` | debugging / tuning helpers |
 | `record_clip.py`, `annotate_gt.py` | record clips and label ground truth |
 | `make_occlusion_clips.py`, `run_occlusion_test.py` | bonus: long-occlusion test |
-| `clips/` | 6 scenario clips + `.gt.json`, plus 5 occlusion clips |
+| `make_reentry_clips.py`, `run_reentry_test.py` | bonus: re-identification test |
+| `clips/` | 6 scenario clips + `.gt.json`, plus 5 occlusion clips and 7 re-entry clips |
 | `results/` | all tables and plots quoted above |
