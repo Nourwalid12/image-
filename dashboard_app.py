@@ -71,9 +71,11 @@ else:
 readout = info_col.empty()
 
 
-def show_readout(t, frame_no, fps, in_view, unique, coverage, switches, exact, n_det=0, reids=None):
+def show_readout(t, frame_no, fps, in_view, unique, coverage, switches, exact, n_det=0, reids=None, note=""):
     label = "ID switches (exact, vs ground truth)" if exact else "ID switches (live proxy)"
     extra = f"\n- **Old IDs given back (re-entry):** {reids}" if reids is not None else ""
+    if reids is not None and note:
+        extra += f"\n- **Last re-ID decision:** {note}"
     readout.markdown(
         f"#### Live readout\n"
         f"- **Frame** {frame_no:05d} · **t** = {t:.1f} s\n"
@@ -172,7 +174,8 @@ try:
             mask_view.image(m, channels="BGR", caption="detector mask (white = moving, hand removed)")
         show_readout(t, n, fps, len(outputs), tracker.unique_seen,
                      100.0 * tracker.frames_with_detection / n, switches, scorer is not None,
-                     len(tracker.last_detections), tracker.reentry_reids if reid else None)
+                     len(tracker.last_detections), tracker.reentry_reids if reid else None,
+                     tracker.reid_note if reid else "")
 finally:
     if not is_cam:
         cap.release()                    # the webcam stays open (cached) for the next run
