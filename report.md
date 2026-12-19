@@ -2,7 +2,7 @@
 
 **Group members:** Nour Walid Ahmed (221000936), Kenzy Baher (221010290), Hana Hazem (221000313)
 
-**Date:** 19 December 2026
+
 
 ## 1. Main pipeline
 
