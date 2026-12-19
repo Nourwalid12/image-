@@ -5,8 +5,6 @@
 - Kenzy Baher (221010290)
 - Hana Hazem (221000313)
 
-**Date:** 19 December 2026
-
 ## 1. Main pipeline
 
 We use classical computer vision only (no deep learning). All code is in `tracker.py`, and every choice is a field in one `Config` class, so the ablation script can turn any step on or off.
