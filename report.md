@@ -9,42 +9,23 @@
 
 ## 1. Main pipeline
 
-We built the tracker with classical computer vision only. There is no deep learning anywhere. All of the code is in `tracker.py`. Every design choice is a field in one `Config` class, so the ablation script can turn any step on or off without us editing the code.
+We use classical computer vision only (no deep learning). All code is in `tracker.py`, and every choice is a field in one `Config` class, so the ablation script can turn any step on or off.
 
-The pipeline has five stages: detect, represent, associate, manage tracks and refine. We also added two small helper steps: splitting merged blobs, and gluing pieces of the same object back together.
+**Detect.** A running-average background in colour, not grey, because a red shirt and a beige wall can have the same grey level. It learns at 0.02, and slower (0.003) under moving blobs so objects do not leave a trail. We blur the frame (5x5) before subtracting, threshold at 25, clean the mask with an opening and a closing, and keep blobs between 3000 px and 60% of the frame.
 
-**Detect.** We use a running-average background in colour (B, G, R) rather than grey. A red shirt and a beige wall can have the same grey level, but they do not have the same colour. The background learns at `bg_alpha = 0.02`. Under moving blobs it learns more slowly (`0.003`), so a moving object does not leave a trail behind it.
+For the lamp switch (04) we added gain compensation (auto-exposure multiplies the pixels), fast re-learning when brightness jumps by more than 15%, and re-ID by a hue-only histogram. Ghost removal heals the background where an object stood at the start.
 
-We blur each frame (5x5 Gaussian) before the subtraction. Then we threshold the largest change over the three channels at 25 and clean the mask with an opening and a 15x15 closing. We keep blobs between 3000 px and 60% of the frame.
+**Represent.** A 16x16 hue-saturation histogram over the blob's own pixels. We leave out V so brightness matters less.
 
-We also added three tools for scenario 04:
-- **Gain compensation.** We divide the frame by its median brightness ratio to the background. We chose this because camera auto-exposure multiplies the pixel values.
-- **Fast re-learning.** When the mean brightness jumps by more than 15% from one frame to the next, the background is re-learned fast (alpha 0.2) for 30 frames.
-- **Re-ID after the lamp switch.** Tracks that were solid before the switch get their old ID back through a hue-only histogram.
+**Associate.** Cost = `0.3 x Bhattacharyya + 0.7 x distance to the predicted position / gate`, with a gate of 25% of the frame width, solved with the Hungarian algorithm (max cost 0.6). Position gets more weight because some objects have almost the same colours (02).
 
-Finally, **ghost removal** heals the background where an object was standing when the background was first learned.
+**Split and glue.** If one blob swallows two or more solid tracks (seen 15+ frames), we replace it with one virtual box per track at its predicted position, so each object keeps its ID while the arms overlap. A small unmatched piece within 20 px of a matched blob is glued onto it, when one object breaks into several blobs.
 
-**Represent.** Each blob is described by a 2D HSV histogram (hue x saturation, 16x16 bins). It is taken over the blob's own pixels, not its whole box, and L1-normalised. We left out V so that brightness changes matter less. A track's histogram is updated slowly (0.3), and only on matches we trust.
+**Manage tracks and refine.** A new ID needs 3 matches in a row, and a track missed for 30 frames is retired. Constant-velocity prediction (smoothed velocity) covers up to 10 unseen frames.
 
-**Associate.** The cost of a match is `0.3 x Bhattacharyya distance + 0.7 x centroid distance / gate`. The distance is measured to the track's predicted position. The gate is 25% of the frame width and is checked before the histogram. We solve the assignment with the Hungarian algorithm and reject any match that costs more than 0.6.
+**Scenario overrides.** In 05 and 06 the arm is not part of the true box, so an arm trim keeps only the hand end of the blob. 06 has fast hands, so it also gets a wider gate (0.5) and max cost 0.8.
 
-We weighted position more than colour because several of our objects have very similar colours (scenario 02).
-
-**Split merged blobs.** When two arms overlap, the detector sees one big blob. If one blob swallows two or more solid tracks, we replace it with one "virtual" detection per track, placed at that track's predicted position. "Solid" means the track was really seen for at least 15 frames. A track can stay virtual for at most 400 frames. This way each object keeps its own ID and size.
-
-**Glue pieces.** One object can break into several blobs, for example a green book in front of a dark frame. An unmatched piece within 20 px of a matched blob is glued onto that box. We do not glue if the joined box would be bigger than 30% of the picture, or if it would contain another tracked object.
-
-**Manage tracks.** A new blob gets an ID only after 3 matches in a row. A track that is missed for 30 frames is retired.
-
-**Refine.** We use constant-velocity prediction with a smoothed velocity (0.5 old + 0.5 new), for up to 10 unseen frames. The predicted position is used in association, splitting and gluing.
-
-**Scenario overrides.** Scenarios 05 and 06 are labelled "object only", which means the arm is not part of the true box. So for those two we switch on an arm trim. It keeps only the part of the arm blob within 0.35 x frame height of the point farthest from the border, which is the hand and the object it holds.
-
-Scenario 06 has fast hands, so it also gets a wider gate (0.5) and a looser cost limit (0.8). All other scenarios use the defaults.
-
-**How we picked the values.** We picked most values with the sweeps in section 4.3. The `min_area`, `max_cost` and `max_missed` values come from those sweeps.
-
-For the merge settings we ran a small grid search (`tune_merge.py`, `results/merge_grid.md`) on scenarios 02 and 03. `merge_min_hits = 15, merge_max_frames = 400` had the best mean (0.831, against 0.752 with splitting off). That grid was run on an older version of the tracker, so its absolute numbers are lower than our final ones.
+The `min_area`, `max_cost` and `max_missed` values come from the sweeps in 4.3. The split settings (15 / 400) come from a small grid search (`tune_merge.py`, `results/merge_grid.md`).
 
 ## 2. Evaluation method
 
@@ -118,15 +99,9 @@ The metric and Hungarian vs greedy changed nothing. Our clips have at most 2 or 
 
 ### 4.3 Parameter sweep
 
-Plots: `results/sweep_min_area.png`, `sweep_max_cost.png`, `sweep_max_missed.png`, `sweep_hist_bins.png`.
+![](results/sweep_min_area.png){width=49%} ![](results/sweep_max_cost.png){width=49%}
 
-![min_area sweep](results/sweep_min_area.png)
-
-![max_cost sweep](results/sweep_max_cost.png)
-
-![max_missed sweep](results/sweep_max_missed.png)
-
-![hist_bins sweep](results/sweep_hist_bins.png)
+![](results/sweep_max_missed.png){width=49%} ![](results/sweep_hist_bins.png){width=49%}
 
 | Parameter | Scn | Values -> Tracking Score | Chosen |
 |---|---|---|---|
@@ -152,7 +127,7 @@ We also checked the scenario-06 gate. With the normal gate of 0.25 instead of 0.
 
 Blurring first removes camera noise before it can turn into a "difference". Blurring the difference image afterwards smears the thin parts of the mask away, which costs 0.149 on 03.
 
-Checking the gate before or after the histogram made no difference on 02 or 03 (0.916 and 0.796 both ways). This fits with the histogram only being a tie-breaker.
+Checking the gate before or after the histogram made no difference (0.916 on 02, 0.796 on 03).
 
 ## 5. Discussion
 
@@ -172,22 +147,13 @@ Checking the gate before or after the histogram made no difference on 02 or 03 (
 The task allows at most two bonuses. We claim the **live dashboard** and **re-identification after leaving the frame**.
 
 *Bonus 1: live Streamlit dashboard* (`streamlit run dashboard_app.py`).
-- It shows the video with a box and ID on each object (one colour per ID), and the detector mask next to it.
-- Every frame it shows the time and frame number, the FPS, how many objects are in view, how many unique objects were seen so far, frame coverage, ID switches and the detections in that frame.
-- It works with the webcam (live) or with a video file (replay). In replay mode with a ground-truth file, coverage and the ID-switch count are exact. With the webcam there is no ground truth, so the ID-switch count is only an estimate (a new ID appearing right where an old one just disappeared).
-- The sidebar lets us switch the colour space, histogram metric, association method, prediction and the re-ID option, so we can see the effect of a choice live.
+- It shows the video with a box and ID on each object, the detector mask, and every frame: time, FPS, objects in view, unique objects, frame coverage and ID switches.
+- It runs on the webcam or on a video file. In replay with a ground-truth file the ID-switch count is exact; on the webcam it is only an estimate. The sidebar switches the main pipeline options live.
 
-*Bonus 2: re-identification after leaving the frame.*
-- **Test.** We built 7 clips where the two mugs walk out of the picture and come back after 1, 3, 6 or 10 s from the opposite side, 10% bigger and 8% darker. In 3 of the clips a new object comes in instead of the purple mug: a notebook, a bottle, or a look-alike "vase" (the purple mug stretched to twice its height). See `make_reentry_clips.py` and `results/bonus_reidentification.md`.
-- **Without re-ID** (scored config), no returning mug gets its old ID (0/2). Re-ID by "nearest exit point" is worse: it swaps the two mugs every time, because each one comes back where the other one left.
-- **Our method.** We keep a "gone" list for tracks that left through the picture edge, with their colour histogram and size, saved while the object was fully in view. A new track gets an old ID only if the histogram is close (≤ 0.5), clearly better than the 2nd best, and the size fits (at most 1.5x different).
-- **Result.** Both mugs get their old IDs back at every gap length (2/2), with 0 wrong IDs, and the notebook, bottle and vase all get new IDs. The score goes from 0.828 to 0.996, and ID switches from 2 to 0.
-- Without the size check, the look-alike vase (same colours, twice as tall) takes the purple mug's ID.
-- It is off by default, so the official scores above do not change. With it on, 5 scenarios are unchanged and 03 goes from 0.796 to 0.809.
-
-![Re-entry test results](results/reentry_test.png)
-
-*Extra work we do not claim.* We also tried a long-occlusion mode (prediction through a gap behind a pillar, `results/occlusion_test.md`). It keeps both mug IDs for gaps up to 4 s, but it lowers 03 to 0.695 and 05 to 0.785, so it is off by default and we do not claim it as a bonus.
+*Bonus 2: re-identification after leaving the frame* (`make_reentry_clips.py`, `results/bonus_reidentification.md`).
+- **Test.** 7 clips where the two mugs leave the picture and come back after 1 to 10 s from the opposite side, plus 3 clips where a new object (notebook, bottle, or a look-alike "vase" twice as tall) comes in instead.
+- **Method.** We keep a "gone" list (colour histogram + size) for tracks that left through the edge. A new track gets an old ID only if the histogram is close (≤ 0.5), clearly better than the 2nd best, and the size fits.
+- **Result.** Old ID back 0/2 -> 2/2 at every gap, 0 wrong IDs, score 0.828 -> 0.996. Re-ID by "nearest exit point" swaps the mugs every time, and without the size check the vase takes the purple mug's ID. It is off by default, so the official scores do not change.
 
 **What we would change next.**
 - Use the shape of the merged blob to place the virtual boxes during a crossing, instead of only the predicted position.
@@ -207,5 +173,4 @@ The task allows at most two bonuses. We claim the **live dashboard** and **re-id
 | 7 | Swept `max_cost` | 06 | 0.6 -> 0.910, 0.8 -> 0.985 | 0.8 for scenario 06 |
 | 8 | Arm trim off | 05, 06 | 0.782 / 0.597 (from 0.819 / 0.985) | Keep the trim for 05 and 06 |
 | 9 | Webcam: skin removal, warm-up 45, confirm 6, background frozen in tracks | own clip `my_test.mp4` | Unique IDs 18 -> 8, exactly 2 objects in 75% of frames (was 53%) | Use as the webcam preset |
-| 10 | Long-occlusion options (memory, full prediction, growing gate, edge velocity) | 5 occlusion clips | 0/2 -> 2/2 IDs kept, score about 0.81 -> 0.98; but 03 -> 0.695, 05 -> 0.785 | Optional, off by default |
-| 11 | Re-ID after leaving the frame (color + size fingerprint, margin) | 7 re-entry clips | Old ID back 0/2 -> 2/2 at 1-10 s, 0 wrong IDs, score 0.828 -> 0.996; position-only re-ID swaps the IDs; color-only gives a look-alike the wrong ID | Optional, off by default (03 -> 0.809, others unchanged) |
+| 10 | Re-ID after leaving the frame (color + size fingerprint, margin) | 7 re-entry clips | Old ID back 0/2 -> 2/2 at 1-10 s, 0 wrong IDs, score 0.828 -> 0.996; position-only re-ID swaps the IDs; color-only gives a look-alike the wrong ID | Optional, off by default (03 -> 0.809, others unchanged) |
