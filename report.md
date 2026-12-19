@@ -39,52 +39,125 @@ All numbers come from `run_ablation.py` (`results/ablation_*.md`). Each variant 
 
 ### 4.1 Leave one out
 
-| Removed | Scn | Without | Default | Change |
-|---|---|---|---|---|
-| Background subtraction (frame diff only) | 01 / 03 | 0.333 / 0.333 | 0.946 / 0.796 | -0.613 / -0.463 |
-| Frame diff only, threshold 10 | 01 / 03 | 0.350 / 0.366 | 0.946 / 0.796 | -0.596 / -0.430 |
-| Merged-blob splitting | 03 | 0.572 | 0.796 | -0.224 |
-| Track retirement | 03 | 0.730 | 0.796 | -0.066 |
-| Histogram matching | 02 / 03 | 0.916 / 0.743 | 0.916 / 0.796 | 0 / -0.053 |
-| Gluing pieces | 04 | 0.822 | 0.951 | -0.129 |
-| Fast re-learn after lamp switch | 04 | 0.918 | 0.951 | -0.033 |
-| Lighting compensation | 04 | 0.929 | 0.951 | -0.022 |
-| Re-ID after lamp switch | 04 | 0.929 | 0.951 | -0.022 |
-| Ghost removal | 06 | 0.966 | 0.985 | -0.019 |
-| Arm trim | 05 / 06 | 0.782 / 0.597 | 0.819 / 0.985 | -0.037 / -0.388 |
+| Variant | Scenario | Detection coverage | ID consistency | Track completeness | Tracking Score | ID switches |
+|---|---|---|---|---|---|---|
+| default (all steps on) | 01 | 0.919 | 1.000 | 0.919 | 0.946 | 0 |
+| no background subtraction (frame-diff only) | 01 | 0.000 | 1.000 | 0.000 | 0.333 | 0 |
+| frame-diff only, threshold lowered to 10 | 01 | 0.051 | 0.978 | 0.022 | 0.350 | 3 |
+| no gluing of left-over pieces | 01 | 0.919 | 0.985 | 0.882 | 0.929 | 2 |
+| default (all steps on) | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| no histogram matching (centroid only) | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| no gluing of left-over pieces | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| default (all steps on) | 03 | 0.757 | 0.967 | 0.664 | 0.796 | 5 |
+| no background subtraction (frame-diff only) | 03 | 0.000 | 1.000 | 0.000 | 0.333 | 0 |
+| frame-diff only, threshold lowered to 10 | 03 | 0.072 | 0.980 | 0.046 | 0.366 | 3 |
+| no histogram matching (centroid only) | 03 | 0.678 | 0.967 | 0.586 | 0.743 | 5 |
+| no track retirement | 03 | 0.678 | 0.953 | 0.559 | 0.730 | 7 |
+| no merged-blob splitting | 03 | 0.474 | 0.967 | 0.276 | 0.572 | 5 |
+| no gluing of left-over pieces | 03 | 0.750 | 0.960 | 0.612 | 0.774 | 6 |
+| default (all steps on) | 04 | 0.926 | 1.000 | 0.926 | 0.951 | 0 |
+| no lighting compensation | 04 | 0.926 | 0.983 | 0.877 | 0.929 | 2 |
+| no fast re-learn after lamp switch | 04 | 0.877 | 1.000 | 0.877 | 0.918 | 0 |
+| no ghost removal | 04 | 0.926 | 1.000 | 0.926 | 0.951 | 0 |
+| no gluing of left-over pieces | 04 | 0.828 | 0.967 | 0.672 | 0.822 | 4 |
+| no re-ID after lamp switch | 04 | 0.926 | 0.983 | 0.877 | 0.929 | 2 |
+| default (all steps on) | 05 | 0.750 | 1.000 | 0.708 | 0.819 | 0 |
+| no track retirement | 05 | 0.750 | 1.000 | 0.708 | 0.819 | 0 |
+| no arm trim | 05 | - | - | - | 0.782 | - |
+| default (all steps on) | 06 | 0.988 | 1.000 | 0.967 | 0.985 | 0 |
+| no ghost removal | 06 | 0.952 | 1.000 | 0.945 | 0.966 | 0 |
+| no arm trim | 06 | - | - | - | 0.597 | - |
+
+Default rows are the per-scenario results from section 3. The two arm-trim runs were done separately from `run_ablation.py` with the same scored configs, and only their Tracking Score was saved.
 
 ### 4.2 Swap the method
 
-| Choice | Results | Scn |
-|---|---|---|
-| Lighting compensation | gain 0.951, shift 0.893 | 04 |
-| Colour space | HSV 0.951, Lab 0.951, RGB 0.940 | 04 |
-| Colour space | HSV = RGB = Lab = 0.916 | 02 |
-| Histogram metric | Bhattacharyya = correlation = intersection = 0.916 | 02 |
-| Association | Hungarian = greedy (0.916 on 02, 0.796 on 03) | 02, 03 |
+| Variant | Scenario | Detection coverage | ID consistency | Track completeness | Tracking Score | ID switches |
+|---|---|---|---|---|---|---|
+| color space = hsv (default) | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| color space = rgb | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| color space = lab (a,b only) | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| metric = bhattacharyya (default) | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| metric = correlation | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| metric = intersection | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| association = hungarian (default) | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| association = greedy | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| association = hungarian (default) | 03 | 0.757 | 0.967 | 0.664 | 0.796 | 5 |
+| association = greedy | 03 | 0.757 | 0.967 | 0.664 | 0.796 | 5 |
+| lighting = gain (default) | 04 | 0.926 | 1.000 | 0.926 | 0.951 | 0 |
+| lighting = shift | 04 | 0.893 | 0.983 | 0.803 | 0.893 | 2 |
+| color space = hsv (default) | 04 | 0.926 | 1.000 | 0.926 | 0.951 | 0 |
+| color space = rgb | 04 | 0.926 | 0.992 | 0.902 | 0.940 | 1 |
+| color space = lab (a,b only) | 04 | 0.926 | 1.000 | 0.926 | 0.951 | 0 |
 
 ### 4.3 Parameter sweep
 
-| Parameter | Scn | Values -> Tracking Score | Chosen |
-|---|---|---|---|
-| `min_area` | 01 | 300 -> 0.723, 900 -> 0.858, 2500 -> 0.946, 3000 -> 0.946, 4000 -> 0.931 | 3000 |
-| `max_cost` | 06 | 0.2 -> 0.656, 0.4 -> 0.863, 0.6 -> 0.910, 0.8 -> 0.985, 1.0 -> 0.985 | 0.8 |
-| `max_missed` | 03 | 2 -> 0.741, 5-15 -> 0.750, 30 -> 0.796, 60 -> 0.796 | 30 |
-| `hist_bins` | 05 | 4-32 -> 0.819, 64 -> 0.779 | 16 |
+**`min_area`** (scenario 01)
 
-![](results/sweep_min_area.png){width=49%} ![](results/sweep_max_cost.png){width=49%}
+| min_area | Detection coverage | ID consistency | Track completeness | Tracking Score | ID switches |
+|---|---|---|---|---|---|
+| 300 | 0.713 | 0.970 | 0.485 | 0.723 | 4 |
+| 600 | 0.824 | 0.963 | 0.507 | 0.765 | 5 |
+| 900 | 0.853 | 0.993 | 0.728 | 0.858 | 1 |
+| 1500 | 0.846 | 0.993 | 0.721 | 0.853 | 1 |
+| 2500 | 0.919 | 1.000 | 0.919 | 0.946 | 0 |
+| 3000 | 0.919 | 1.000 | 0.919 | 0.946 | 0 |
+| 4000 | 0.897 | 1.000 | 0.897 | 0.931 | 0 |
 
-![](results/sweep_max_missed.png){width=49%} ![](results/sweep_hist_bins.png){width=49%}
+![](results/sweep_min_area.png){width=60%}
+
+**`max_cost`** (scenario 06)
+
+| max_cost | Detection coverage | ID consistency | Track completeness | Tracking Score | ID switches |
+|---|---|---|---|---|---|
+| 0.2 | 0.881 | 0.854 | 0.233 | 0.656 | 12 |
+| 0.3 | 0.940 | 0.939 | 0.403 | 0.761 | 5 |
+| 0.4 | 0.976 | 0.963 | 0.651 | 0.863 | 3 |
+| 0.6 | 0.976 | 0.988 | 0.767 | 0.910 | 1 |
+| 0.8 | 0.988 | 1.000 | 0.967 | 0.985 | 0 |
+| 1.0 | 0.988 | 1.000 | 0.967 | 0.985 | 0 |
+
+![](results/sweep_max_cost.png){width=60%}
+
+**`max_missed`** (scenario 03)
+
+| max_missed | Detection coverage | ID consistency | Track completeness | Tracking Score | ID switches |
+|---|---|---|---|---|---|
+| 2 | 0.697 | 0.967 | 0.559 | 0.741 | 5 |
+| 5 | 0.697 | 0.973 | 0.579 | 0.750 | 4 |
+| 10 | 0.697 | 0.973 | 0.579 | 0.750 | 4 |
+| 15 | 0.697 | 0.973 | 0.579 | 0.750 | 4 |
+| 30 | 0.757 | 0.967 | 0.664 | 0.796 | 5 |
+| 60 | 0.757 | 0.967 | 0.664 | 0.796 | 5 |
+
+![](results/sweep_max_missed.png){width=60%}
+
+**`hist_bins`** (scenario 05)
+
+| hist_bins | Detection coverage | ID consistency | Track completeness | Tracking Score | ID switches |
+|---|---|---|---|---|---|
+| 4 | 0.750 | 1.000 | 0.708 | 0.819 | 0 |
+| 8 | 0.750 | 1.000 | 0.708 | 0.819 | 0 |
+| 16 | 0.750 | 1.000 | 0.708 | 0.819 | 0 |
+| 32 | 0.750 | 1.000 | 0.708 | 0.819 | 0 |
+| 64 | 0.750 | 0.987 | 0.599 | 0.779 | 1 |
+
+![](results/sweep_hist_bins.png){width=60%}
 
 ### 4.4 Step order
 
-| Variant | Scn 03 | Scn 04 |
-|---|---|---|
-| Blur before subtraction (default) | 0.796 | 0.951 |
-| Blur after subtraction | 0.647 | 0.902 |
-| No blur | 0.697 | 0.888 |
-
-Gate before or after the histogram: no difference (0.916 on 02, 0.796 on 03).
+| Variant | Scenario | Detection coverage | ID consistency | Track completeness | Tracking Score | ID switches |
+|---|---|---|---|---|---|---|
+| centroid gate BEFORE histogram (default) | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| centroid gate AFTER histogram | 02 | 0.883 | 0.993 | 0.870 | 0.916 | 1 |
+| blur BEFORE subtraction (default) | 03 | 0.757 | 0.967 | 0.664 | 0.796 | 5 |
+| blur AFTER subtraction | 03 | 0.612 | 0.973 | 0.355 | 0.647 | 4 |
+| no blur | 03 | 0.684 | 0.953 | 0.454 | 0.697 | 7 |
+| centroid gate BEFORE histogram (default) | 03 | 0.757 | 0.967 | 0.664 | 0.796 | 5 |
+| centroid gate AFTER histogram | 03 | 0.757 | 0.967 | 0.664 | 0.796 | 5 |
+| blur BEFORE subtraction (default) | 04 | 0.926 | 1.000 | 0.926 | 0.951 | 0 |
+| blur AFTER subtraction | 04 | 0.885 | 0.992 | 0.828 | 0.902 | 1 |
+| no blur | 04 | 0.844 | 0.992 | 0.828 | 0.888 | 1 |
 
 ## 5. Discussion
 
